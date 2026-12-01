@@ -97,7 +97,7 @@ func (r *HTTPRouteReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 
 	// Same rule as the Ingress controller: refused tags get nothing, and
 	// that is settled before anything is written.
-	want, err := requestedTags(r.Cfg, hr.GetNamespace(), hr.GetAnnotations())
+	want, err := requestAllowed(r.Cfg, hr.GetNamespace(), hr.GetAnnotations(), meshHosts(httpRouteHostnames(hr)))
 	if err != nil {
 		refusal := refuseTags(ctx, r.Client, r.Recorder, hr, r.Cfg, parent, err)
 		reportStatus(ctx, r.Client, r.Recorder, hr, refusedAll(httpRouteHostsOf(hr), err.Error()))

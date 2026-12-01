@@ -181,6 +181,7 @@ func effectiveSettings(cfg controller.Config, s safety) []any {
 		"ALLOWED_TAGS", cfg.AllowedTags,
 		"ALLOWED_NAMESPACES", cfg.AllowedNamespaces,
 		"NAMESPACE_TAGS", cfg.NamespaceTags,
+		"NAMESPACE_NAMES", cfg.NamespaceNames,
 		"WATCH_HTTPROUTES", !cfg.SkipHTTPRoutes,
 		"DRY_RUN", s.dryRun,
 		"REAP_DRY_RUN", s.reapDryRun,
@@ -330,6 +331,11 @@ func main() {
 		setupLog.Error(err, "invalid namespace settings")
 		os.Exit(1)
 	}
+	namespaceNames, err := controller.NameSettings(os.Getenv("NAMESPACE_NAMES"), allowedNamespaces)
+	if err != nil {
+		setupLog.Error(err, "invalid namespace settings")
+		os.Exit(1)
+	}
 	if len(allowedNamespaces) == 0 {
 		// logr has no warning level, so the line says what it is.
 		setupLog.Info("warning: ALLOWED_NAMESPACES is " + controller.AllNamespaces + ", so an object in any namespace may be published. In a cluster others can write to, list the namespaces instead")
@@ -392,6 +398,7 @@ func main() {
 		DryRun:            safe.dryRun,
 		PublishServices:   safe.publishServices,
 		PublishVMs:        safe.publishVMs,
+		NamespaceNames:    namespaceNames,
 		Egress:            safe.egress,
 		TailnetDomain:     tailnetDomain,
 		VMTags:            vmTags,

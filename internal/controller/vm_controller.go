@@ -266,7 +266,7 @@ func vmService(cfg Config, vm *unstructured.Unstructured) (*corev1.Service, erro
 		},
 		Spec: spec,
 	}
-	if _, err := requestedTags(cfg, svc.Namespace, ann); err != nil {
+	if _, err := requestAllowed(cfg, svc.Namespace, ann, []string{hostnameAsked(svc)}); err != nil {
 		return nil, err
 	}
 	if _, err := publishedHostname(svc); err != nil {

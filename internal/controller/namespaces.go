@@ -130,3 +130,116 @@ func NamespaceSettings(allowedNamespaces, namespaceTags string) (allowed []strin
 	}
 	return allowed, tags, nil
 }
+
+// ReasonNameRefused is the Event reason on a parent asking for a device name
+// its namespace does not own.
+const ReasonNameRefused = "NameNotAllowed"
+
+var errNameRefused = errors.New("the namespace does not own the name")
+
+// nameRefusal is a parent asking for a name outside its namespace's entry in
+// NAMESPACE_NAMES. Handled like refused tags: nothing new, and a device it
+// already has stays.
+type nameRefusal struct {
+	namespace, name string
+	owned           []string
+}
+
+func (r *nameRefusal) Error() string {
+	if len(r.owned) == 0 {
+		return fmt.Sprintf("the namespace %s owns no device names, and this asks for %q", r.namespace, r.name)
+	}
+	return fmt.Sprintf("the device name %q is not one the namespace %s owns (%s)", r.name, r.namespace, strings.Join(r.owned, ", "))
+}
+
+func (r *nameRefusal) Unwrap() error { return errNameRefused }
+
+// NameSettings parses NAMESPACE_NAMES: namespace=names entries separated by
+// semicolons. A name may end in "*", which stands for any ending; "*" alone
+// is every name. Unset, names are first come, first served. Set, a namespace
+// may use only what its entry says, and one with no entry may use none: a
+// list that left the rest open would protect nothing but what it names.
+//
+// No name may be owned twice, by name or by pattern, "*" alone included.
+// Two owners of one name would be back to whoever comes first.
+func NameSettings(setting string, allowed []string) (map[string][]string, error) {
+	if strings.TrimSpace(setting) == "" {
+		return nil, nil
+	}
+	out := map[string][]string{}
+	owner := map[string]string{}
+	for _, entry := range strings.Split(setting, ";") {
+		if entry = strings.TrimSpace(entry); entry == "" {
+			continue
+		}
+		ns, list, ok := strings.Cut(entry, "=")
+		ns = strings.TrimSpace(ns)
+		if !ok || len(validation.IsDNS1123Label(ns)) > 0 {
+			return nil, fmt.Errorf("NAMESPACE_NAMES: %q is not namespace=names; want entries such as \"media=jellyfin,media-*\" separated by semicolons", entry)
+		}
+		if _, dup := out[ns]; dup {
+			return nil, fmt.Errorf("NAMESPACE_NAMES names the namespace %s twice", ns)
+		}
+		if len(allowed) > 0 && !(Config{AllowedNamespaces: allowed}).namespaceAllowed(ns) {
+			return nil, fmt.Errorf("NAMESPACE_NAMES gives names to the namespace %s, which ALLOWED_NAMESPACES does not list", ns)
+		}
+		names := splitTags(list)
+		if len(names) == 0 {
+			return nil, fmt.Errorf("NAMESPACE_NAMES gives the namespace %s no name", ns)
+		}
+		for _, n := range names {
+			plain := strings.TrimSuffix(n, "*")
+			if n != "*" && len(validation.IsDNS1123Label(strings.TrimSuffix(plain, "-"))) > 0 || len(plain) > 63 {
+				return nil, fmt.Errorf("NAMESPACE_NAMES: namespace %s: %q is not a device name, or one ending in \"*\"", ns, n)
+			}
+			for other, o := range owner {
+				if o != ns && (nameMatches(other, plain) && !strings.HasSuffix(n, "*") || nameMatches(n, strings.TrimSuffix(other, "*")) && !strings.HasSuffix(other, "*") ||
+					strings.HasSuffix(n, "*") && strings.HasSuffix(other, "*") && (strings.HasPrefix(plain, strings.TrimSuffix(other, "*")) || strings.HasPrefix(strings.TrimSuffix(other, "*"), plain))) {
+					return nil, fmt.Errorf("NAMESPACE_NAMES: %q of the namespace %s and %q of the namespace %s can be the same name; a name has one owner", n, ns, other, o)
+				}
+			}
+			owner[n] = ns
+		}
+		out[ns] = names
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("NAMESPACE_NAMES is %q, which names no namespace; leave it unset for names to be first come, first served", setting)
+	}
+	return out, nil
+}
+
+// nameMatches is whether name is what pattern says.
+func nameMatches(pattern, name string) bool {
+	if start, any := strings.CutSuffix(pattern, "*"); any {
+		return strings.HasPrefix(name, start)
+	}
+	return pattern == name
+}
+
+// namesAllowed is an error for the first of names the namespace does not own.
+func (c Config) namesAllowed(namespace string, names []string) error {
+	if c.NamespaceNames == nil {
+		return nil
+	}
+	owned := c.NamespaceNames[namespace]
+next:
+	for _, n := range names {
+		for _, p := range owned {
+			if nameMatches(p, n) {
+				continue next
+			}
+		}
+		return &nameRefusal{namespace: namespace, name: n, owned: owned}
+	}
+	return nil
+}
+
+// requestAllowed is requestedTags for a parent that publishes these device
+// names: what it asks for, when all of it is its to ask for.
+func requestAllowed(cfg Config, namespace string, ann map[string]string, names []string) ([]string, error) {
+	tags, err := requestedTags(cfg, namespace, ann)
+	if err != nil {
+		return nil, err
+	}
+	return tags, cfg.namesAllowed(namespace, names)
+}

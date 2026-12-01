@@ -111,6 +111,9 @@ type Config struct {
 	// PublishVMs turns on publishing KubeVirt VirtualMachines (PUBLISH_VMS;
 	// vm_controller.go). It needs PublishServices.
 	PublishVMs bool
+	// NamespaceNames is which device names each namespace owns
+	// (NAMESPACE_NAMES); nil when names are first come, first served.
+	NamespaceNames map[string][]string
 	// Egress turns on egress proxies (EGRESS; egress_controller.go). Off, none
 	// is made or kept up, and one made earlier is left as it is: its parent
 	// is not this run's to judge. A parent being deleted still has its
@@ -210,7 +213,7 @@ func (r *IngressReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 
 	// Before anything is written, the finalizer included: a parent asking
 	// for tags it may not have gets nothing at all.
-	want, err := requestedTags(r.Cfg, ing.Namespace, ing.Annotations)
+	want, err := requestAllowed(r.Cfg, ing.Namespace, ing.Annotations, hostsOf(&ing))
 	if err != nil {
 		refusal := refuseTags(ctx, r.Client, r.Recorder, &ing, r.Cfg, parent, err)
 		reportStatus(ctx, r.Client, r.Recorder, &ing, refusedAll(hostsOf(&ing), err.Error()))

@@ -153,7 +153,7 @@ func (r *ServiceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	// Everything the annotations ask for is settled before anything is
 	// written, the finalizer included: a request that cannot be met as
 	// written gets nothing at all rather than something near it.
-	want, err := requestedTags(r.Cfg, svc.Namespace, svc.Annotations)
+	want, err := requestAllowed(r.Cfg, svc.Namespace, svc.Annotations, []string{hostnameAsked(&svc)})
 	if err != nil {
 		refusal := refuseTags(ctx, r.Client, r.Recorder, &svc, r.Cfg, parent, err)
 		reportStatus(ctx, r.Client, r.Recorder, &svc, []deviceStatus{refusedStatus(hostnameAsked(&svc), err.Error())})

@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	corev1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -243,5 +244,89 @@ func TestNamespacesMustBeNamedOrAllAskedFor(t *testing.T) {
 		if _, _, err := NamespaceSettings(bad, ""); err == nil {
 			t.Errorf("ALLOWED_NAMESPACES=%q was accepted", bad)
 		}
+	}
+}
+
+// With NAMESPACE_NAMES set a namespace has the names it was given and no
+// others, whichever kind of parent asks.
+func TestANamespaceUsesOnlyItsOwnNames(t *testing.T) {
+	names := map[string][]string{"apps": {"nas", "apps-*"}, "other": {"gitlab"}}
+	for what, tc := range map[string]struct {
+		parent client.Object
+		ok     bool
+	}{
+		"a route with its own name":          {exposedRoute("r", nil, "nas.example.com"), true},
+		"a route under its prefix":           {exposedRoute("r", nil, "apps-db.example.com"), true},
+		"a route with another's name":        {exposedRoute("r", nil, "gitlab.example.com"), false},
+		"a route with one of each":           {exposedRoute("r", nil, "nas.example.com", "gitlab.example.com"), false},
+		"an Ingress with another's name":     {exposedIngress("i", nil, "gitlab.example.com"), false},
+		"a name nobody owns":                 {exposedIngress("i", nil, "free.example.com"), false},
+		"the prefix without what follows it": {exposedIngress("i", nil, "apps.example.com"), false},
+		"a Service named like another's":     {publishedService("gitlab", nil, tcpPort("p", 80)), false},
+		"a Service asking for another's":     {publishedService("nas", map[string]string{hostnameAnnotation: "gitlab"}, tcpPort("p", 80)), false},
+		"a Service with its own name":        {publishedService("nas", nil, tcpPort("p", 80)), true},
+	} {
+		t.Run(what, func(t *testing.T) {
+			w := newWorld(t, tc.parent)
+			w.cfg.PublishServices, w.cfg.NamespaceNames = true, names
+			var err error
+			if svc, isService := tc.parent.(*corev1.Service); isService {
+				_, err = w.publish(svc)
+			} else {
+				_, err = w.reconcile(tc.parent)
+			}
+			if ok := err == nil && len(w.hs.keys) == 1; ok != tc.ok {
+				t.Errorf("err %v, %d keys; want allowed=%v", err, len(w.hs.keys), tc.ok)
+			}
+			if !tc.ok {
+				if len(w.hs.keys) != 0 {
+					t.Error("a key was minted")
+				}
+				if ev := w.drainEvents(); len(ev) != 1 || !strings.Contains(ev[0], ReasonNameRefused) {
+					t.Errorf("events %q, want one %s", ev, ReasonNameRefused)
+				}
+			}
+		})
+	}
+}
+
+// A device already there stays when its name stops being allowed.
+func TestANameTakenAwayIsNotATeardown(t *testing.T) {
+	route := exposedRoute("r", nil, "nas.example.com")
+	w := newWorld(t, route)
+	w.mustReconcile(route)
+	w.joined("7", "nas")
+	w.cfg.NamespaceNames = map[string][]string{"other": {"nas"}}
+	if _, err := w.reconcile(route); err == nil {
+		t.Error("not refused")
+	}
+	w.reap(&Reaper{})
+	if w.deployment("nas-mesh") == nil || len(w.hs.deleted) != 0 {
+		t.Error("the device was taken down")
+	}
+}
+
+func TestNameSettings(t *testing.T) {
+	if n, err := NameSettings(" ", nil); err != nil || n != nil {
+		t.Errorf("unset: %v, %v", n, err)
+	}
+	if n, err := NameSettings("media=jellyfin,media-*; ci=gitlab", []string{"media", "ci"}); err != nil || len(n) != 2 {
+		t.Errorf("%v, %v", n, err)
+	}
+	for _, good := range []string{"a=*", "a=x,x-*,*", "a=web-*;b=webhook"} {
+		if _, err := NameSettings(good, nil); err != nil {
+			t.Errorf("%q: %v", good, err)
+		}
+	}
+	for _, bad := range []string{
+		";", "media", "media=", "=x", "Media=x", "a=x;a=y", "a=x;b=x", "a=x-*;b=x-y", "b=x-y;a=x-*",
+		"a=x-*;b=x-y-*", "a=x-y-*;b=x-*", "a=*;b=x", "a=x;b=*", "a=*;b=*", "a=*-x", "a=X", "a=x_y", "a=x*y",
+	} {
+		if n, err := NameSettings(bad, nil); err == nil {
+			t.Errorf("%q was accepted as %v", bad, n)
+		}
+	}
+	if _, err := NameSettings("a=x;c=y", []string{"a"}); err == nil {
+		t.Error("a namespace outside ALLOWED_NAMESPACES was given names")
 	}
 }

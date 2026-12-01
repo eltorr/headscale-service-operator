@@ -247,6 +247,14 @@ spec:
             # which is every namespace's.
             # - name: NAMESPACE_TAGS
             #   value: media=tag:media,tag:tv;ci=tag:ci
+            # Which device names each namespace owns: namespace=names entries
+            # separated by semicolons, where a name may end in "*". Unset,
+            # names are first come, first served. Set, a namespace may use
+            # only its own, and one with no entry may publish nothing; no
+            # name may have two owners. A device a parent already has stays
+            # when its name is no longer allowed.
+            # - name: NAMESPACE_NAMES
+            #   value: media=jellyfin,media-*;ci=gitlab,registry
             # Exposing a service should be a decision, not a side effect of
             # installing a chart. This is about Ingresses and HTTPRoutes
             # only. A Service is published on the tailnet only while

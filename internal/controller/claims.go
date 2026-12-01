@@ -358,8 +358,8 @@ func liveClaim(ctx context.Context, c client.Client, cfg Config, p parentRef, ho
 // place. A proxy passed on keeps its node, with the tags it has, and a parent
 // that is refused is never reconciled far enough to change them: handed one,
 // it would hold a device under a tag it may not ask for.
-func mayInherit(cfg Config, obj client.Object) bool {
-	_, err := requestedTags(cfg, obj.GetNamespace(), obj.GetAnnotations())
+func mayInherit(cfg Config, obj client.Object, host string) bool {
+	_, err := requestAllowed(cfg, obj.GetNamespace(), obj.GetAnnotations(), []string{host})
 	return err == nil
 }
 
@@ -384,7 +384,7 @@ func claimsOn(ctx context.Context, c client.Client, cfg Config, host string) ([]
 		}
 	}
 	for i := range routes.Items {
-		if cl := httpRouteClaim(cfg, &routes.Items[i], host); cl != nil && mayInherit(cfg, &routes.Items[i]) {
+		if cl := httpRouteClaim(cfg, &routes.Items[i], host); cl != nil && mayInherit(cfg, &routes.Items[i], host) {
 			out = append(out, *cl)
 		}
 	}
@@ -394,7 +394,7 @@ func claimsOn(ctx context.Context, c client.Client, cfg Config, host string) ([]
 		return nil, err
 	}
 	for i := range ingresses.Items {
-		if cl := ingressClaim(cfg, &ingresses.Items[i], host); cl != nil && mayInherit(cfg, &ingresses.Items[i]) {
+		if cl := ingressClaim(cfg, &ingresses.Items[i], host); cl != nil && mayInherit(cfg, &ingresses.Items[i], host) {
 			out = append(out, *cl)
 		}
 	}

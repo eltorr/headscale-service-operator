@@ -219,6 +219,9 @@ func refuseTags(ctx context.Context, c client.Client, rec record.EventRecorder, 
 	if errors.Is(refusal, errNamespaceRefused) {
 		reason, remedy = ReasonNamespaceRefused, "Have the operator's owner add the namespace to ALLOWED_NAMESPACES"
 	}
+	if errors.Is(refusal, errNameRefused) {
+		reason, remedy = ReasonNameRefused, "Use a name the namespace owns, or have the operator's owner add this one in NAMESPACE_NAMES"
+	}
 	msg := fmt.Sprintf("Not publishing %s: %v. Nothing was minted, created or changed. %s; this is retried.",
 		parent, refusal, remedy)
 	if len(existing) > 0 {
