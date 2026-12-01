@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"os"
 	"os/signal"
 	"strconv"
@@ -58,14 +60,12 @@ func settings() (s broker.Settings, err error) {
 	if s.User, err = need("HEADSCALE_USER"); err != nil {
 		return s, err
 	}
-	tags, err := need("ALLOWED_TAGS")
+	roles, err := need("ROLES")
 	if err != nil {
 		return s, err
 	}
-	for _, t := range strings.Split(tags, ",") {
-		if t = strings.TrimSpace(t); t != "" {
-			s.Tags = append(s.Tags, t)
-		}
+	if s.Roles, err = broker.ParseRoles(roles); err != nil {
+		return s, fmt.Errorf("ROLES: %w", err)
 	}
 	s.MaxTTL = 24 * time.Hour
 	if s.MintsPerHour, err = number("MAX_MINTS_PER_HOUR", 20); err != nil {
@@ -84,8 +84,11 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	url, err := need("HEADSCALE_URL")
+	hsURL, err := need("HEADSCALE_URL")
 	if err != nil {
+		return err
+	}
+	if err := checkURL(hsURL); err != nil {
 		return err
 	}
 	keyFile, err := need("HEADSCALE_APIKEY_FILE")
@@ -104,7 +107,7 @@ func run() error {
 	if (cert == "" || key == "") && os.Getenv("ALLOW_HTTP") != "true" {
 		return errors.New("TLS_CERT_FILE and TLS_KEY_FILE have to be set: minted keys and the caller's token cross this connection. ALLOW_HTTP=true serves without")
 	}
-	hs, _, err := headscale.NewFromSettings(url, "", keyFile)
+	hs, _, err := headscale.NewFromSettings(hsURL, "", keyFile)
 	if err != nil {
 		return err
 	}
@@ -116,17 +119,31 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
 	start, cancel := context.WithTimeout(ctx, time.Minute)
-	n, err := rec.Adopt(start, os.Getenv("ADOPT_KEY_IDS"))
-	cancel()
-	if err != nil {
-		return fmt.Errorf("ADOPT_KEY_IDS: %w", err)
-	}
-	b, err := broker.New(hs, &broker.TokenReviews{Client: kc, Audience: audience}, rec, set, log)
+	defer cancel()
+	b, err := broker.New(start, hs, &broker.TokenReviews{Client: kc, Audience: audience, Subject: set.Caller}, rec, set, log)
 	if err != nil {
 		return err
 	}
-	log.Info("starting", "caller", set.Caller, "audience", audience, "tags", set.Tags, "maxTTL", set.MaxTTL.String(),
+	n, err := b.Adopt(start, os.Getenv("ADOPT_KEY_IDS"))
+	if err != nil {
+		return fmt.Errorf("ADOPT_KEY_IDS: %w", err)
+	}
+	log.Info("starting", "caller", set.Caller, "audience", audience, "roles", set.Roles, "maxTTL", set.MaxTTL.String(),
 		"mintsPerHour", set.MintsPerHour, "removalsPerTenMinutes", set.RemovalsPerTenMinutes, "retagsPerTenMinutes", set.RetagsPerTenMinutes, "adopted", n, "tls", cert != "")
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(24 * time.Hour):
+			}
+			c, done := context.WithTimeout(ctx, time.Minute)
+			if _, err := b.Prune(c); err != nil {
+				log.Error(err, "could not tidy the record")
+			}
+			done()
+		}
+	}()
 	go watchExpiry(ctx, hs)
 
 	mux := http.NewServeMux()
@@ -192,4 +209,21 @@ func watchExpiry(ctx context.Context, hs *headscale.Client) {
 		case <-time.After(wait):
 		}
 	}
+}
+
+// checkURL refuses a headscale the key would reach in the clear, or through
+// anything that can be pointed elsewhere. Whoever may write Services can make
+// a Service name lead to a pod of their own; with https that pod has no
+// certificate to show, and a loopback address leads nowhere else.
+func checkURL(v string) error {
+	u, err := url.Parse(v)
+	if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || strings.Trim(u.Path, "/") != "" {
+		return errors.New("HEADSCALE_URL has to be a scheme and a host, such as http://127.0.0.1:8080")
+	}
+	ip, err := netip.ParseAddr(u.Hostname())
+	switch {
+	case u.Scheme == "https", u.Scheme == "http" && err == nil && ip.IsLoopback():
+		return nil
+	}
+	return fmt.Errorf("HEADSCALE_URL is %s://%s: the API key would cross the network in the clear, to whatever the name leads to. Use https, or run the broker in headscale's pod and use http://127.0.0.1", u.Scheme, u.Host)
 }

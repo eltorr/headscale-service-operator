@@ -2,11 +2,15 @@ package broker
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"testing"
+	"time"
 
 	authv1 "k8s.io/api/authentication/v1"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -28,10 +32,11 @@ func TestTokenReviews(t *testing.T) {
 			return fail
 		},
 	})
-	tr := &TokenReviews{Client: c, Audience: "headscale-broker"}
+	tr := &TokenReviews{Client: c, Audience: "headscale-broker", Subject: op}
+	good := jwt(op, "headscale-broker", time.Hour)
 	ctx := context.Background()
 	for range 3 {
-		if u, ok, err := tr.Who(ctx, "a"); u != op || !ok || err != nil {
+		if u, ok, err := tr.Who(ctx, good); u != op || !ok || err != nil {
 			t.Fatal(u, ok, err)
 		}
 	}
@@ -45,56 +50,76 @@ func TestTokenReviews(t *testing.T) {
 	} {
 		status = s
 		for range 2 {
-			if _, ok, _ := tr.Who(ctx, name); ok {
+			if _, ok, _ := tr.Who(ctx, jwt(op, "headscale-broker", time.Hour)+name); ok {
 				t.Errorf("%s was accepted", name)
 			}
 		}
 	}
+	// What does not even claim to be the caller's is not asked about.
+	before := asked
+	for name, tok := range map[string]string{
+		"another subject": jwt("system:serviceaccount:apps:x", "headscale-broker", time.Hour), "another audience": jwt(op, "api", time.Hour),
+		"over": jwt(op, "headscale-broker", -time.Minute), "not a token": "abc", "two parts": "a.b", "bad base64": "a.!.c", "not json": "a.YQ.c", "empty": "",
+	} {
+		if _, ok, err := tr.Who(ctx, tok); ok || err != nil || asked != before {
+			t.Errorf("%s: %v, %v, asked %d", name, ok, err, asked-before)
+		}
+	}
 	fail = errors.New("down")
-	if _, ok, err := tr.Who(ctx, "new"); ok || err == nil {
+	if _, ok, err := tr.Who(ctx, good+"new"); ok || err == nil {
 		t.Error("accepted a token nobody could review")
 	}
+}
+
+func jwt(sub, aud string, valid time.Duration) string {
+	p, _ := json.Marshal(map[string]any{"sub": sub, "aud": []string{aud}, "exp": time.Now().Add(valid).Unix()})
+	return "h." + base64.RawURLEncoding.EncodeToString(p) + ".s"
 }
 
 func TestTheRecordOutlivesTheBroker(t *testing.T) {
 	c := fake.NewClientBuilder().WithScheme(clientgoscheme.Scheme).Build()
 	ctx := context.Background()
-	rec := func() *ConfigMapRecord {
-		return &ConfigMapRecord{Client: c, Namespace: "headscale-broker", Name: "keys"}
+	rec := &ConfigMapRecord{Client: c, Namespace: "headscale", Name: "keys"}
+	if _, _, err := rec.Get(ctx, "7"); err == nil {
+		t.Error("a record that is not there read as empty")
 	}
-	if has, err := rec().Has(ctx, "7"); has || err != nil {
-		t.Error(has, err)
+	if err := rec.Add(ctx, Entry{ID: "7"}); err == nil {
+		t.Error("made a record by itself")
 	}
-	if err := rec().Add(ctx, "7"); err != nil {
+	if err := c.Create(ctx, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "headscale", Name: "keys"}}); err != nil {
 		t.Fatal(err)
 	}
-	if n, err := rec().Adopt(ctx, " 8, 9 ,,7"); n != 3 || err != nil {
-		t.Error(n, err)
+	at := time.Date(2026, 12, 1, 1, 2, 3, 0, time.UTC)
+	for _, e := range []Entry{{ID: "7", Minted: at, Created: at.Add(5 * time.Microsecond)}, {ID: "8", Minted: at}} {
+		if err := rec.Add(ctx, e); err != nil {
+			t.Fatal(err)
+		}
+		if got, has, err := rec.Get(ctx, e.ID); !has || err != nil || !got.Created.Equal(e.Created) || !got.Minted.Equal(e.Minted) {
+			t.Errorf("%+v came back as %+v, %v, %v", e, got, has, err)
+		}
 	}
-	for id, want := range map[string]bool{"7": true, "8": true, "9": true, "1": false, "": false, "79": false} {
-		if has, err := rec().Has(ctx, id); has != want || err != nil {
+	for _, id := range []string{"1", "", "79"} {
+		if _, has, err := rec.Get(ctx, id); has || err != nil {
 			t.Errorf("%q: %v, %v", id, has, err)
 		}
 	}
-	for _, bad := range []string{"x", "8 9", "-1", "1;2"} {
-		if _, err := rec().Adopt(ctx, bad); err == nil {
-			t.Errorf("adopted %q", bad)
-		}
+	if err := rec.Drop(ctx, []string{"7", "nosuch"}); err != nil {
+		t.Fatal(err)
 	}
-	var cm corev1.ConfigMap
-	if err := c.Get(ctx, client.ObjectKey{Namespace: "headscale-broker", Name: "keys"}, &cm); err != nil || len(cm.Data) != 3 {
-		t.Error(err, cm.Data)
+	if all, err := rec.All(ctx); err != nil || len(all) != 1 || all[0].ID != "8" {
+		t.Error(all, err)
 	}
-	// An error that is not "there is none" is never read as "not ours" and
-	// never as "ours".
+	// A record that cannot be read is neither "ours" nor "not ours".
 	down := interceptor.NewClient(c, interceptor.Funcs{Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
 		return errors.New("down")
 	}})
-	r := &ConfigMapRecord{Client: down, Namespace: "headscale-broker", Name: "keys"}
-	if has, err := r.Has(ctx, "7"); has || err == nil {
+	r := &ConfigMapRecord{Client: down, Namespace: "headscale", Name: "keys"}
+	if _, has, err := r.Get(ctx, "8"); has || err == nil {
 		t.Error(has, err)
 	}
-	if err := r.Add(ctx, "10"); err == nil {
-		t.Error("added without a record")
+	for _, v := range []string{"", "x", "2026-12-01T01:02:03Z y"} {
+		if _, err := parseEntry("1", v); err == nil {
+			t.Errorf("%q was read", v)
+		}
 	}
 }

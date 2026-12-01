@@ -3,6 +3,8 @@ package broker
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
@@ -12,7 +14,6 @@ import (
 	authv1 "k8s.io/api/authentication/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -23,6 +24,11 @@ type TokenReviews struct {
 	Client   client.Client
 	Audience string
 
+	// Subject is the one whose tokens are worth asking about.
+	Subject string
+
+	once sync.Once
+	busy chan struct{}
 	mu   sync.Mutex
 	seen map[[32]byte]seen
 }
@@ -44,6 +50,19 @@ func (t *TokenReviews) Who(ctx context.Context, token string) (string, bool, err
 	if hit && time.Now().Before(s.until) {
 		return s.user, true, nil
 	}
+	// Read without being believed: a token that does not even claim to be the
+	// caller's, or is over, is not worth a question to the API server. What is
+	// believed comes from there.
+	if !claims(token, t.Subject, t.Audience) {
+		return "", false, nil
+	}
+	t.once.Do(func() { t.busy = make(chan struct{}, 4) })
+	select {
+	case t.busy <- struct{}{}:
+		defer func() { <-t.busy }()
+	case <-ctx.Done():
+		return "", false, ctx.Err()
+	}
 	tr := &authv1.TokenReview{Spec: authv1.TokenReviewSpec{Token: token, Audiences: []string{t.Audience}}}
 	if err := t.Client.Create(ctx, tr); err != nil {
 		return "", false, fmt.Errorf("reviewing a token: %w", err)
@@ -62,6 +81,23 @@ func (t *TokenReviews) Who(ctx context.Context, token string) (string, bool, err
 	return tr.Status.User.Username, true, nil
 }
 
+func claims(token, subject, audience string) bool {
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		return false
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return false
+	}
+	var c struct {
+		Sub string   `json:"sub"`
+		Aud []string `json:"aud"`
+		Exp int64    `json:"exp"`
+	}
+	return json.Unmarshal(raw, &c) == nil && c.Sub == subject && slices.Contains(c.Aud, audience) && time.Now().Unix() < c.Exp
+}
+
 // ConfigMapRecord keeps the minted ids in a ConfigMap in the broker's
 // namespace, one key each. They are not secret; that nobody else may write
 // them is what matters, so the namespace is the broker's alone.
@@ -72,59 +108,93 @@ type ConfigMapRecord struct {
 
 func (c *ConfigMapRecord) get(ctx context.Context) (*corev1.ConfigMap, error) {
 	var cm corev1.ConfigMap
+	// A record that is not there is an error and not an empty one. It is
+	// made with the broker, by whoever installs it: made here, a deleted one
+	// would come back empty and every device would be out of reach.
 	err := c.Client.Get(ctx, client.ObjectKey{Namespace: c.Namespace, Name: c.Name}, &cm)
 	return &cm, err
 }
 
-func (c *ConfigMapRecord) Has(ctx context.Context, id string) (bool, error) {
-	cm, err := c.get(ctx)
-	if apierrors.IsNotFound(err) {
-		return false, nil
+const entryPrefix = "key-"
+
+func (e Entry) value() string {
+	created := ""
+	if !e.Created.IsZero() {
+		created = e.Created.UTC().Format(time.RFC3339Nano)
 	}
-	_, has := cm.Data["key-"+id]
-	return has && err == nil, err
+	return e.Minted.UTC().Format(time.RFC3339) + " " + created
 }
 
-func (c *ConfigMapRecord) Add(ctx context.Context, id string) error { return c.add(ctx, id, "minted") }
+func parseEntry(id, v string) (Entry, error) {
+	e := Entry{ID: id}
+	minted, created, _ := strings.Cut(v, " ")
+	var err error
+	if e.Minted, err = time.Parse(time.RFC3339, minted); err != nil {
+		return e, fmt.Errorf("the record of key %s: %w", id, err)
+	}
+	if created != "" {
+		if e.Created, err = time.Parse(time.RFC3339Nano, created); err != nil {
+			return e, fmt.Errorf("the record of key %s: %w", id, err)
+		}
+	}
+	return e, nil
+}
 
-func (c *ConfigMapRecord) add(ctx context.Context, id, how string) error {
+func (c *ConfigMapRecord) Get(ctx context.Context, id string) (Entry, bool, error) {
+	cm, err := c.get(ctx)
+	if err != nil {
+		return Entry{}, false, err
+	}
+	v, has := cm.Data[entryPrefix+id]
+	if !has {
+		return Entry{}, false, nil
+	}
+	e, err := parseEntry(id, v)
+	return e, err == nil, err
+}
+
+func (c *ConfigMapRecord) All(ctx context.Context) ([]Entry, error) {
+	cm, err := c.get(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var out []Entry
+	for k, v := range cm.Data {
+		if id, ours := strings.CutPrefix(k, entryPrefix); ours {
+			e, err := parseEntry(id, v)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, e)
+		}
+	}
+	return out, nil
+}
+
+func (c *ConfigMapRecord) change(ctx context.Context, f func(map[string]string)) error {
 	for try := 0; ; try++ {
 		cm, err := c.get(ctx)
-		if apierrors.IsNotFound(err) {
-			err = c.Client.Create(ctx, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: c.Namespace, Name: c.Name},
-				Data: map[string]string{"key-" + id: how + " " + time.Now().UTC().Format(time.RFC3339)}})
-		} else if err == nil {
-			if _, has := cm.Data["key-"+id]; has {
-				return nil
-			}
+		if err == nil {
 			if cm.Data == nil {
 				cm.Data = map[string]string{}
 			}
-			cm.Data["key-"+id] = how + " " + time.Now().UTC().Format(time.RFC3339)
+			f(cm.Data)
 			err = c.Client.Update(ctx, cm)
 		}
-		if err == nil || try == 4 || !apierrors.IsConflict(err) && !apierrors.IsAlreadyExists(err) {
+		if err == nil || try == 4 || !apierrors.IsConflict(err) {
 			return err
 		}
 	}
 }
 
-// Adopt puts the ids of keys minted before the broker was there on record:
-// the owner's word, given once in a setting, that their devices are the
-// operator's.
-func (c *ConfigMapRecord) Adopt(ctx context.Context, setting string) (int, error) {
-	n := 0
-	for _, id := range strings.Split(setting, ",") {
-		if id = strings.TrimSpace(id); id == "" {
-			continue
+func (c *ConfigMapRecord) Add(ctx context.Context, e Entry) error {
+	return c.change(ctx, func(d map[string]string) { d[entryPrefix+e.ID] = e.value() })
+}
+
+func (c *ConfigMapRecord) Drop(ctx context.Context, ids []string) error {
+	return c.change(ctx, func(d map[string]string) {
+		for _, id := range ids {
+			delete(d, entryPrefix+id)
 		}
-		if !idRE.MatchString(id) {
-			return n, fmt.Errorf("%q is not a key id", id)
-		}
-		if err := c.add(ctx, id, "adopted"); err != nil {
-			return n, err
-		}
-		n++
-	}
-	return n, nil
+	})
 }

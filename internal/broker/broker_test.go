@@ -79,14 +79,31 @@ func (a fakeAuth) Who(_ context.Context, t string) (string, bool, error) {
 }
 
 type memRecord struct {
-	ids map[string]bool
+	ids map[string]Entry
 	err error
+	// addErr fails the writing alone.
+	addErr error
 }
 
-func (m *memRecord) Has(_ context.Context, id string) (bool, error) { return m.ids[id], m.err }
-func (m *memRecord) Add(_ context.Context, id string) error {
-	if m.err == nil {
-		m.ids[id] = true
+func (m *memRecord) Get(_ context.Context, id string) (Entry, bool, error) {
+	e, ok := m.ids[id]
+	return e, ok, m.err
+}
+func (m *memRecord) Add(_ context.Context, e Entry) error {
+	if m.err == nil && m.addErr == nil {
+		m.ids[e.ID] = e
+	}
+	return errors.Join(m.err, m.addErr)
+}
+func (m *memRecord) All(context.Context) (out []Entry, err error) {
+	for _, e := range m.ids {
+		out = append(out, e)
+	}
+	return out, m.err
+}
+func (m *memRecord) Drop(_ context.Context, ids []string) error {
+	for _, id := range ids {
+		delete(m.ids, id)
 	}
 	return m.err
 }
@@ -99,41 +116,59 @@ type world struct {
 	b   *Broker
 	url string
 	log *strings.Builder
+	now func() time.Time
 }
+
+var made = time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
 
 func newWorld(t *testing.T, change ...func(*Settings)) *world {
 	t.Helper()
 	key := func(id string, reusable bool) *headscale.PreAuthKey {
-		return &headscale.PreAuthKey{ID: id, Reusable: reusable}
+		return &headscale.PreAuthKey{ID: id, Reusable: reusable, CreatedAt: made}
 	}
-	w := &world{log: &strings.Builder{}, rec: &memRecord{ids: map[string]bool{"41": true, "42": true, "43": true, "44": true}}, hs: &fakeHS{tagged: map[string][]string{},
+	w := &world{log: &strings.Builder{}, rec: &memRecord{ids: map[string]Entry{}}, hs: &fakeHS{tagged: map[string][]string{},
 		nodes: map[string]*headscale.Node{
-			"1": {ID: "1", GivenName: "ours", Tags: []string{"tag:svc"}, PreAuthKey: key("41", false)},
-			"2": {ID: "2", GivenName: "phone"},
-			"3": {ID: "3", GivenName: "printer", Tags: []string{"tag:svc"}, PreAuthKey: key("99", false)},
-			"4": {ID: "4", GivenName: "shared", Tags: []string{"tag:svc"}, PreAuthKey: key("42", true)},
-			"5": {ID: "5", GivenName: "promoted", Tags: []string{"tag:svc", "tag:infra"}, PreAuthKey: key("43", false)},
-			"6": {ID: "6", GivenName: "untagged", PreAuthKey: key("44", false)},
-			"7": {ID: "8", GivenName: "mixed up", Tags: []string{"tag:svc"}, PreAuthKey: key("41", false)},
+			"1":  {ID: "1", GivenName: "ours", Tags: []string{"tag:svc"}, PreAuthKey: key("41", false)},
+			"2":  {ID: "2", GivenName: "phone"},
+			"3":  {ID: "3", GivenName: "printer", Tags: []string{"tag:svc"}, PreAuthKey: key("99", false)},
+			"4":  {ID: "4", GivenName: "shared", Tags: []string{"tag:svc"}, PreAuthKey: key("42", true)},
+			"5":  {ID: "5", GivenName: "promoted", Tags: []string{"tag:svc", "tag:infra"}, PreAuthKey: key("43", false)},
+			"6":  {ID: "6", GivenName: "untagged", PreAuthKey: key("44", false)},
+			"9":  {ID: "9", GivenName: "signed in since", Tags: []string{"tag:svc"}, PreAuthKey: key("41", false), RegisterMethod: "REGISTER_METHOD_OIDC"},
+			"10": {ID: "10", GivenName: "another key of that id", Tags: []string{"tag:svc"}, PreAuthKey: &headscale.PreAuthKey{ID: "41", CreatedAt: made.Add(time.Hour)}},
+			"11": {ID: "11", GivenName: "two roles", Tags: []string{"tag:svc", "tag:vm"}, PreAuthKey: key("41", false)},
+			"12": {ID: "12", GivenName: "vm", Tags: []string{"tag:vm"}, PreAuthKey: key("42", false)},
+			"7":  {ID: "8", GivenName: "mixed up", Tags: []string{"tag:svc"}, PreAuthKey: key("41", false)},
 		},
 		raw: map[string]string{
 			"/api/v1/health":     "",
-			"/api/v1/node":       `{"nodes":[{"id":"1","givenName":"ours","tags":["tag:svc"],"preAuthKey":{"id":"41","key":"hskey-auth-abc-***"}}]}`,
+			"/api/v1/node":       `{"nodes":[{"id":"1","givenName":"ours","tags":["tag:svc"],"machineKey":"mkey:zzz","user":{"email":"someone@example.com"},"preAuthKey":{"id":"41","key":"hskey-auth-abc-***"}}]}`,
 			"/api/v1/node/1":     `{"node":{"id":"1","givenName":"ours"}}`,
-			"/api/v1/preauthkey": `{"preAuthKeys":[{"id":"41","key":"hskey-auth-abc-***"},{"id":"9","key":"hskey-auth-whole","deep":[{"key":"hskey-auth-whole"}]}]}`,
+			"/api/v1/preauthkey": `{"preAuthKeys":[{"id":"41","key":"hskey-auth-abc-***","createdAt":"2026-11-01T00:00:00Z","user":{"email":"someone@example.com"}},{"id":"9","key":"hskey-auth-whole","createdAt":"2026-11-01T00:00:00Z"},{"id":"70","reusable":true,"key":"x***"}]}`,
 			"/api/v1/user":       `{"users":[{"id":"1","name":"lab","email":"lab@example.com"},{"id":"2","name":"someone","email":"someone@example.com"}]}`,
 		}}}
-	set := Settings{Caller: op, User: "lab", Tags: []string{"tag:svc", "tag:vm", "tag:ssh"}, MaxTTL: 24 * time.Hour, MintsPerHour: 3, RemovalsPerTenMinutes: 2, RetagsPerTenMinutes: 2}
+	for _, id := range []string{"41", "42", "43", "44"} {
+		w.rec.ids[id] = Entry{ID: id, Minted: made, Created: made}
+	}
+	for id, n := range w.hs.nodes {
+		if id != "2" && id != "9" {
+			n.RegisterMethod = "REGISTER_METHOD_AUTH_KEY"
+		}
+	}
+	// Started eleven minutes ago, so that what is used up at the start is free.
+	w.now = func() time.Time { return time.Now().Add(-11 * time.Minute) }
+	set := Settings{Caller: op, User: "1", Roles: []Role{{Required: []string{"tag:svc"}}, {Required: []string{"tag:vm"}, Optional: []string{"tag:ssh"}}}, Now: func() time.Time { return w.now() }, MaxTTL: 24 * time.Hour, MintsPerHour: 3, RemovalsPerTenMinutes: 2, RetagsPerTenMinutes: 2}
 	for _, c := range change {
 		c(&set)
 	}
 	var mu sync.Mutex
 	log := funcr.New(func(p, a string) { mu.Lock(); defer mu.Unlock(); fmt.Fprintln(w.log, p, a) }, funcr.Options{})
-	b, err := New(w.hs, fakeAuth{"good": op, "other": "system:serviceaccount:apps:x"}, w.rec, set, log)
+	b, err := New(context.Background(), w.hs, fakeAuth{"good": op, "other": "system:serviceaccount:apps:x"}, w.rec, set, log)
 	if err != nil {
 		t.Fatal(err)
 	}
 	w.b = b
+	w.now = time.Now
 	srv := httptest.NewServer(b)
 	t.Cleanup(srv.Close)
 	w.url = srv.URL
@@ -182,10 +217,11 @@ func TestTheOperatorsClientWorksThroughTheBroker(t *testing.T) {
 		t.Errorf("readiness: %v", err)
 	}
 	k, err := c.CreatePreAuthKey(ctx, "lab@example.com", []string{"tag:vm", "tag:ssh"}, 24*time.Hour)
+	w.hs.raw["/api/v1/preauthkey"] = strings.Replace(w.hs.raw["/api/v1/preauthkey"], `[{`, `[{"id":"500"},{`, 1)
 	if err != nil || k.ID != "500" || k.Key == "" || !reflect.DeepEqual(k.ACLTags, []string{"tag:vm", "tag:ssh"}) || k.Reusable {
 		t.Fatalf("mint: %+v, %v", k, err)
 	}
-	if w.hs.user != "lab" || !w.rec.ids["500"] {
+	if w.hs.user != "1" || w.rec.ids["500"].ID != "500" {
 		t.Errorf("minted under %q, on record %v", w.hs.user, w.rec.ids["500"])
 	}
 	if n, err := c.ListNodes(ctx); err != nil || len(n) != 1 || n[0].KeyID() != "41" {
@@ -200,7 +236,8 @@ func TestTheOperatorsClientWorksThroughTheBroker(t *testing.T) {
 	if k, err := c.FindPreAuthKey(ctx, "41"); err != nil || k == nil || k.KeyPrefix == "" {
 		t.Errorf("key: %+v, %v", k, err)
 	}
-	if err := c.SetTags(ctx, "1", []string{"tag:vm"}); err != nil || !reflect.DeepEqual(w.hs.tagged["1"], []string{"tag:vm"}) {
+	w.hs.nodes["12"].PreAuthKey = &headscale.PreAuthKey{ID: "42", CreatedAt: made}
+	if err := c.SetTags(ctx, "12", []string{"tag:vm", "tag:ssh"}); err != nil || len(w.hs.tagged["12"]) != 2 {
 		t.Errorf("tags: %v, %v", err, w.hs.tagged)
 	}
 	if err := c.DeleteNode(ctx, "1"); err != nil || len(w.hs.deleted) != 1 {
@@ -268,6 +305,11 @@ func TestOnlyPlainKeysAreMinted(t *testing.T) {
 		"another tag":      mintReq(`["tag:infra"]`, ""),
 		"one of each":      mintReq(`["tag:svc","tag:infra"]`, ""),
 		"a tag in caps":    mintReq(`["TAG:SVC"]`, ""),
+		"two roles":        mintReq(`["tag:svc","tag:vm"]`, ""),
+		"ssh alone":        mintReq(`["tag:ssh"]`, ""),
+		"ssh on a service": mintReq(`["tag:svc","tag:ssh"]`, ""),
+		"a tag twice":      mintReq(`["tag:svc","tag:svc"]`, ""),
+		"garbage after":    mintReq(`["tag:svc"]`, "") + " ]x",
 		"a spaced tag":     mintReq(`["tag:svc "]`, ""),
 		"an unknown field": mintReq(`["tag:svc"]`, `,"hidden":true`),
 		"two requests":     mintReq(`["tag:svc"]`, "") + mintReq(`["tag:svc"]`, ""),
@@ -287,7 +329,7 @@ func TestOnlyPlainKeysAreMinted(t *testing.T) {
 	}
 	w.untouched(t)
 	// Whoever is asked for, keys are the broker's user's.
-	if code, _ := w.ask(t, "POST", "/api/v1/preauthkey", "good", strings.Replace(mintReq(`["tag:svc"]`, ""), `"user":"1"`, `"user":"2"`, 1)); code != 200 || w.hs.user != "lab" {
+	if code, _ := w.ask(t, "POST", "/api/v1/preauthkey", "good", strings.Replace(mintReq(`["tag:svc"]`, ""), `"user":"1"`, `"user":"2"`, 1)); code != 200 || w.hs.user != "1" {
 		t.Errorf("%d, minted under %q", code, w.hs.user)
 	}
 }
@@ -297,7 +339,7 @@ func TestAWrongOrUnrecordedKeyIsWithdrawnAndNotHandedOver(t *testing.T) {
 		"reusable":     func(w *world) { w.hs.alter = func(k *headscale.PreAuthKey) { k.Reusable = true } },
 		"other tags":   func(w *world) { w.hs.alter = func(k *headscale.PreAuthKey) { k.ACLTags = []string{"tag:infra"} } },
 		"untagged":     func(w *world) { w.hs.alter = func(k *headscale.PreAuthKey) { k.ACLTags = nil } },
-		"no record":    func(w *world) { w.rec.err = errors.New("no") },
+		"no record":    func(w *world) { w.rec.addErr = errors.New("no") },
 		"a strange id": func(w *world) { w.hs.alter = func(k *headscale.PreAuthKey) { k.ID = "../1" } },
 	} {
 		w := newWorld(t)
@@ -310,7 +352,7 @@ func TestAWrongOrUnrecordedKeyIsWithdrawnAndNotHandedOver(t *testing.T) {
 }
 
 func TestOnlyItsOwnDevicesAreTouched(t *testing.T) {
-	for id, why := range map[string]string{"2": "a person's device", "3": "a key not on record", "4": "a reusable key", "5": "a tag it does not give out", "6": "no tag", "7": "an answer about another device"} {
+	for id, why := range map[string]string{"2": "a person's device", "3": "a key not on record", "4": "a reusable key", "5": "a tag it does not give out", "6": "no tag", "7": "an answer about another device", "9": "signed in since", "10": "another key of that id", "11": "two roles"} {
 		w := newWorld(t)
 		for _, q := range [][2]string{{"DELETE", ""}, {"POST", "/tags"}} {
 			if code, _ := w.ask(t, q[0], "/api/v1/node/"+id+q[1], "good", `{"tags":["tag:svc"]}`); code != 422 {
@@ -320,7 +362,7 @@ func TestOnlyItsOwnDevicesAreTouched(t *testing.T) {
 		w.untouched(t)
 	}
 	w := newWorld(t)
-	for _, tags := range []string{`[]`, `null`, `["tag:infra"]`, `["tag:svc","tag:infra"]`} {
+	for _, tags := range []string{`[]`, `null`, `["tag:infra"]`, `["tag:svc","tag:infra"]`, `["tag:vm"]`, `["tag:vm","tag:ssh"]`, `["tag:svc","tag:ssh"]`} {
 		if code, _ := w.ask(t, "POST", "/api/v1/node/1/tags", "good", `{"tags":`+tags+`}`); code != 422 {
 			t.Errorf("tags %s: %d", tags, code)
 		}
@@ -357,7 +399,7 @@ func TestLimits(t *testing.T) {
 	if got := count(5, func() int { c, _ := w.ask(t, "DELETE", "/api/v1/node/1", "good", ""); return c }); got != 2 {
 		t.Errorf("%d removed, want 2", got)
 	}
-	if got := count(5, func() int { c, _ := w.ask(t, "POST", "/api/v1/node/1/tags", "good", `{"tags":["tag:vm"]}`); return c }); got != 2 {
+	if got := count(5, func() int { c, _ := w.ask(t, "POST", "/api/v1/node/1/tags", "good", `{"tags":["tag:svc"]}`); return c }); got != 2 {
 		t.Errorf("%d retagged, want 2", got)
 	}
 	// A refused request takes no turn.
@@ -385,6 +427,11 @@ func TestReadsLeakNoKeyAndNoOtherUser(t *testing.T) {
 	if _, body := w.ask(t, "GET", "/api/v1/preauthkey", "good", ""); strings.Contains(body, "whole") || !strings.Contains(body, "abc-***") {
 		t.Errorf("keys: %s", body)
 	}
+	for _, p := range []string{"/api/v1/node", "/api/v1/preauthkey"} {
+		if _, body := w.ask(t, "GET", p, "good", ""); strings.Contains(body, "someone@") || strings.Contains(body, "mkey") {
+			t.Errorf("%s tells more than the operator reads: %s", p, body)
+		}
+	}
 	if _, body := w.ask(t, "GET", "/api/v1/user", "good", ""); strings.Contains(body, "someone") {
 		t.Errorf("users: %s", body)
 	}
@@ -393,6 +440,7 @@ func TestReadsLeakNoKeyAndNoOtherUser(t *testing.T) {
 	if l := w.log.String(); strings.Contains(l, "hskey") || strings.Contains(l, "secret-token") || strings.Contains(l, "good") || !strings.Contains(l, "minted a key") {
 		t.Errorf("log: %s", l)
 	}
+	w.b.forget()
 	w.hs.err = errors.New("dial tcp 10.0.0.9:8080: refused")
 	if code, body := w.ask(t, "GET", "/api/v1/node", "good", ""); code != 502 || strings.Contains(body, "10.0.0.9") {
 		t.Errorf("%d %s", code, body)
@@ -400,19 +448,166 @@ func TestReadsLeakNoKeyAndNoOtherUser(t *testing.T) {
 }
 
 func TestSettingsAreRefusedWhenTheyWouldMeanNothing(t *testing.T) {
-	good := Settings{Caller: "c", User: "u", Tags: []string{"tag:svc"}, MaxTTL: time.Hour, MintsPerHour: 1, RemovalsPerTenMinutes: 1, RetagsPerTenMinutes: 1}
-	if _, err := New(nil, nil, nil, good, logr.Discard()); err != nil {
+	good := Settings{Caller: "c", User: "1", Roles: []Role{{Required: []string{"tag:svc"}}}, MaxTTL: time.Hour, MintsPerHour: 1, RemovalsPerTenMinutes: 1, RetagsPerTenMinutes: 1}
+	rec := &memRecord{ids: map[string]Entry{}}
+	ctx := context.Background()
+	if _, err := New(ctx, nil, nil, rec, good, logr.Discard()); err != nil {
 		t.Error(err)
 	}
 	for name, change := range map[string]func(*Settings){
-		"no caller": func(s *Settings) { s.Caller = "" }, "no user": func(s *Settings) { s.User = "" }, "no tags": func(s *Settings) { s.Tags = nil },
-		"a bad tag": func(s *Settings) { s.Tags = []string{"svc"} }, "a wildcard": func(s *Settings) { s.Tags = []string{"tag:*"} },
+		"no caller": func(s *Settings) { s.Caller = "" }, "a user by name": func(s *Settings) { s.User = "lab" }, "no roles": func(s *Settings) { s.Roles = nil },
 		"no ttl": func(s *Settings) { s.MaxTTL = 0 }, "no limit": func(s *Settings) { s.MintsPerHour = 0 },
 	} {
 		s := good
 		change(&s)
-		if _, err := New(nil, nil, nil, s, logr.Discard()); err == nil {
+		if _, err := New(ctx, nil, nil, rec, s, logr.Discard()); err == nil {
 			t.Errorf("%s was accepted", name)
+		}
+	}
+	if _, err := New(ctx, nil, nil, &memRecord{err: errors.New("no")}, good, logr.Discard()); err == nil {
+		t.Error("started without its record")
+	}
+	if r, err := ParseRoles("tag:svc; tag:vm, tag:ssh? ;"); err != nil || len(r) != 2 || len(r[1].Optional) != 1 {
+		t.Error(r, err)
+	}
+	for _, bad := range []string{"svc", "tag:*", "tag:ssh?", "tag:A", "tag:svc,,tag:vm", "tag:svc tag:vm"} {
+		if r, err := ParseRoles(bad); err == nil {
+			t.Errorf("%q read as %v", bad, r)
+		}
+	}
+}
+
+// A caller who can restart the broker gets no fresh limits by it.
+func TestLimitsOutliveARestart(t *testing.T) {
+	w := newWorld(t)
+	for range 3 {
+		w.ask(t, "POST", "/api/v1/preauthkey", "good", mintReq(`["tag:svc"]`, ""))
+	}
+	again, err := New(context.Background(), w.hs, fakeAuth{"good": op}, w.rec, w.b.set, logr.Discard())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.mints.take() || again.removes.take() || again.retags.take() {
+		t.Error("a restart gave the limits back")
+	}
+	w.now = func() time.Time { return time.Now().Add(61 * time.Minute) }
+	if !again.mints.take() || !again.removes.take() || !again.retags.take() {
+		t.Error("the limits never come back")
+	}
+}
+
+func TestAFullRecordMintsNothing(t *testing.T) {
+	w := newWorld(t)
+	for i := range maxRecord {
+		id := strconv.Itoa(10000 + i)
+		w.rec.ids[id] = Entry{ID: id, Minted: made}
+	}
+	if code, _ := w.ask(t, "POST", "/api/v1/preauthkey", "good", mintReq(`["tag:svc"]`, "")); code != 429 {
+		t.Errorf("%d", code)
+	}
+	w.untouched(t)
+}
+
+// A caller that gives up costs no turn and does not leave a key behind.
+func TestAGivenUpRequest(t *testing.T) {
+	w := newWorld(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	r := httptest.NewRequest("POST", "/api/v1/preauthkey", strings.NewReader(mintReq(`["tag:svc"]`, ""))).WithContext(ctx)
+	for range 5 {
+		if _, err := w.b.mint(ctx, r); err == nil {
+			t.Error("minted for a caller that has gone")
+		}
+		r = httptest.NewRequest("POST", "/api/v1/preauthkey", strings.NewReader(mintReq(`["tag:svc"]`, ""))).WithContext(ctx)
+	}
+	w.untouched(t)
+	if code, _ := w.ask(t, "POST", "/api/v1/preauthkey", "good", mintReq(`["tag:svc"]`, "")); code != 200 {
+		t.Errorf("the turns were used up: %d", code)
+	}
+}
+
+type slowHS struct {
+	*fakeHS
+	mu        sync.Mutex
+	now, peak int
+	gate      chan struct{}
+}
+
+func (s *slowHS) GetRaw(ctx context.Context, p string) (json.RawMessage, error) {
+	s.mu.Lock()
+	s.now++
+	s.peak = max(s.peak, s.now)
+	s.mu.Unlock()
+	<-s.gate
+	s.mu.Lock()
+	s.now--
+	s.mu.Unlock()
+	return s.fakeHS.GetRaw(ctx, p)
+}
+
+func TestReadsAreFewAtATime(t *testing.T) {
+	w := newWorld(t)
+	slow := &slowHS{fakeHS: w.hs, gate: make(chan struct{})}
+	w.b.hs = slow
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	codes := map[int]int{}
+	for range 200 {
+		wg.Go(func() {
+			c, _ := w.ask(t, "GET", "/api/v1/node", "good", "")
+			mu.Lock()
+			codes[c]++
+			mu.Unlock()
+		})
+	}
+	for {
+		mu.Lock()
+		busy := codes[503]
+		mu.Unlock()
+		if busy >= 168 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	close(slow.gate)
+	wg.Wait()
+	if slow.peak > 4 || codes[200] == 0 || codes[200] > 32 {
+		t.Errorf("headscale was asked %d at a time, answers %v", slow.peak, codes)
+	}
+}
+
+func TestAdopt(t *testing.T) {
+	w := newWorld(t)
+	ctx := context.Background()
+	if n, err := w.b.Adopt(ctx, " 9, ,41,999 "); n != 1 || err != nil || w.rec.ids["9"].Created != made || w.rec.ids["999"].ID != "" {
+		t.Errorf("%d, %v, %v", n, err, w.rec.ids)
+	}
+	for _, bad := range []string{"70", "x", "9;10"} {
+		if _, err := w.b.Adopt(ctx, bad); err == nil {
+			t.Errorf("adopted %q", bad)
+		}
+	}
+	// Adopting costs none of the hour's mints.
+	if b, _ := New(ctx, w.hs, nil, w.rec, w.b.set, logr.Discard()); !b.mints.take() {
+		t.Error("adopted keys count as mints")
+	}
+}
+
+func TestPrune(t *testing.T) {
+	w := newWorld(t)
+	ctx := context.Background()
+	now := time.Now()
+	old := now.Add(-72 * time.Hour)
+	w.rec.ids = map[string]Entry{"41": {ID: "41", Minted: old}, "gone": {ID: "gone", Minted: old}, "new": {ID: "new", Minted: now}, "live": {ID: "live", Minted: old}, "lapsed": {ID: "lapsed", Minted: old}}
+	w.hs.raw["/api/v1/preauthkey"] = fmt.Sprintf(`{"preAuthKeys":[{"id":"live","expiration":%q},{"id":"lapsed","expiration":%q},{"id":"41"}]}`, now.Add(time.Hour).Format(time.RFC3339), now.Add(-48*time.Hour).Format(time.RFC3339))
+	if n, err := w.b.Prune(ctx); n != 2 || err != nil || len(w.rec.ids) != 3 || w.rec.ids["gone"].ID != "" || w.rec.ids["lapsed"].ID != "" {
+		t.Errorf("%d, %v, %v", n, err, w.rec.ids)
+	}
+	for _, empty := range []string{`{"nodes":[]}`, `{"nodes":[{"id":"1"}]}`, `{}`} {
+		w.rec.ids = map[string]Entry{"gone": {ID: "gone", Minted: old}}
+		w.hs.raw["/api/v1/node"] = empty
+		if _, err := w.b.Prune(ctx); err == nil || len(w.rec.ids) != 1 {
+			t.Errorf("believed %s: %v", empty, w.rec.ids)
 		}
 	}
 }

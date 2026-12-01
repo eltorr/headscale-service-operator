@@ -12,10 +12,13 @@ COPY cmd/ cmd/
 COPY internal/ internal/
 
 # CGO off keeps it static so it runs on distroless:static.
-RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/operator ./cmd
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/operator ./cmd \
+ && CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/broker ./cmd/broker
 
 FROM gcr.io/distroless/static:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
 WORKDIR /
 COPY --from=build /out/operator /operator
+# The key broker: the same image, started with /broker (config/broker.yaml).
+COPY --from=build /out/broker /broker
 USER 65532:65532
 ENTRYPOINT ["/operator"]

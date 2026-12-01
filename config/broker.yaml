@@ -1,0 +1,131 @@
+# The key broker: it holds the headscale API key so that the operator does not.
+#
+# Run it as a second container in headscale's own pod. It then reaches
+# headscale over loopback, and the key crosses no network that a Service could
+# be pointed away from. What belongs in that pod is at the end; the rest is
+# applied as it is, in headscale's namespace ("headscale" here).
+#
+# Nobody but the owner may write in this namespace: the ConfigMap below decides
+# which devices the operator may remove, and the pod holds the key.
+#
+# Moving over:
+#   1. Apply this and start the broker with ADOPT_KEY_IDS, the ids of the keys
+#      the operator's devices joined with. Take them from headscale and read
+#      them through; never from the operator's Secrets, which the operator
+#      could have written.
+#   2. Point the operator at it: HEADSCALE_URL=https://headscale-broker.headscale.svc:8443,
+#      HEADSCALE_APIKEY_FILE at a projected token (below), SSL_CERT_FILE at
+#      the CA of the broker's certificate.
+#   3. Make a new API key for the broker, expire the old one, and delete the
+#      operator's Secret. Until then the operator's namespace still holds a key.
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: headscale-broker, namespace: headscale }
+automountServiceAccountToken: false
+---
+# Empty at first, and made here: the broker does not make one, so that a
+# deleted record stops it and does not start it over.
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: headscale-broker-keys, namespace: headscale }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: { name: headscale-broker, namespace: headscale }
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["headscale-broker-keys"]
+    verbs: ["get", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: { name: headscale-broker, namespace: headscale }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: headscale-broker }
+subjects: [{ kind: ServiceAccount, name: headscale-broker, namespace: headscale }]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: { name: headscale-broker }
+rules:
+  - apiGroups: ["authentication.k8s.io"]
+    resources: ["tokenreviews"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: { name: headscale-broker }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: headscale-broker }
+subjects: [{ kind: ServiceAccount, name: headscale-broker, namespace: headscale }]
+---
+apiVersion: v1
+kind: Service
+metadata: { name: headscale-broker, namespace: headscale }
+spec:
+  selector: { app: headscale }
+  ports: [{ name: broker, port: 8443, targetPort: 8443 }]
+---
+# Only the operator's pod reaches the broker's port. headscale's own ports stay
+# as they were; narrow them too where you can.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: headscale-broker, namespace: headscale }
+spec:
+  podSelector: { matchLabels: { app: headscale } }
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: headscale-system } }
+          podSelector: { matchLabels: { app: headscale-service-operator } }
+      ports: [{ port: 8443 }]
+    - ports: [{ port: 8080 }, { port: 9090 }]
+# ---
+# In headscale's pod (serviceAccountName: headscale-broker, one replica):
+#
+#   containers:
+#     - name: broker
+#       image: REGISTRY/headscale-service-operator:VERSION   # by digest
+#       command: ["/broker"]
+#       securityContext:
+#         runAsNonRoot: true
+#         runAsUser: 65532
+#         allowPrivilegeEscalation: false
+#         readOnlyRootFilesystem: true
+#         capabilities: { drop: ["ALL"] }
+#         seccompProfile: { type: RuntimeDefault }
+#       resources: { requests: { cpu: 10m, memory: 32Mi }, limits: { memory: 128Mi } }
+#       env:
+#         - { name: HEADSCALE_URL, value: "http://127.0.0.1:8080" }
+#         - { name: HEADSCALE_APIKEY_FILE, value: /etc/broker/key/apikey }
+#         - { name: HEADSCALE_USER, value: "1" }              # its numeric id
+#         - { name: CALLER, value: "system:serviceaccount:headscale-system:headscale-service-operator" }
+#         - { name: AUDIENCE, value: headscale-broker }
+#         # One role a device each; "?" marks a tag that may come and go.
+#         - { name: ROLES, value: "tag:svc;tag:vm,tag:ssh?" }
+#         - { name: ADOPT_KEY_IDS, value: "" }
+#         - { name: TLS_CERT_FILE, value: /etc/broker/tls/tls.crt }
+#         - { name: TLS_KEY_FILE, value: /etc/broker/tls/tls.key }
+#         - { name: POD_NAMESPACE, valueFrom: { fieldRef: { fieldPath: metadata.namespace } } }
+#       readinessProbe: { httpGet: { path: /healthz, port: 8443, scheme: HTTPS } }
+#       volumeMounts:
+#         - { name: broker-key, mountPath: /etc/broker/key, readOnly: true }
+#         - { name: broker-tls, mountPath: /etc/broker/tls, readOnly: true }
+#         - { name: broker-api, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true }
+#   volumes:
+#     - { name: broker-key, secret: { secretName: headscale-broker-apikey } }
+#     - { name: broker-tls, secret: { secretName: headscale-broker-tls } }
+#     # Its token for the API server, in this container alone.
+#     - name: broker-api
+#       projected:
+#         sources:
+#           - serviceAccountToken: { path: token, expirationSeconds: 3600 }
+#           - configMap: { name: kube-root-ca.crt, items: [{ key: ca.crt, path: ca.crt }] }
+#           - downwardAPI: { items: [{ path: namespace, fieldRef: { fieldPath: metadata.namespace } }] }
+#
+# In the operator's pod, in place of the API key's Secret:
+#
+#   volumes:
+#     - name: apikey
+#       projected:
+#         sources:
+#           - serviceAccountToken: { path: apikey, audience: headscale-broker, expirationSeconds: 600 }
