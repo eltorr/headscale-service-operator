@@ -62,3 +62,17 @@ func TestAnEndlessAnswerIsNotReadToTheEnd(t *testing.T) {
 		t.Errorf("the whole %d bytes were taken; want the read to stop near %d", got, maxResponseBytes)
 	}
 }
+
+// The key is not taken along to wherever an answer points.
+func TestARedirectIsNotFollowed(t *testing.T) {
+	asked := 0
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { asked++ }))
+	defer other.Close()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, other.URL, http.StatusTemporaryRedirect)
+	}))
+	defer srv.Close()
+	if _, err := New(srv.URL, "test-key").ListNodes(context.Background()); err == nil || asked != 0 {
+		t.Errorf("followed: %v, asked %d times", err, asked)
+	}
+}

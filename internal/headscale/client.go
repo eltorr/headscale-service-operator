@@ -39,7 +39,11 @@ func New(baseURL, apiKey string) *Client {
 		APIKey:  apiKey,
 		// Headscale is in-cluster; a generous but bounded timeout keeps a wedged
 		// control plane from stalling the whole reconcile queue.
-		HTTP: &http.Client{Timeout: 20 * time.Second},
+		// No redirect is followed: the key goes with a request wherever it goes,
+		// and headscale redirects none of these.
+		HTTP: &http.Client{Timeout: 20 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}},
 	}
 }
 
