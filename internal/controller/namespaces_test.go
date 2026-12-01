@@ -330,3 +330,18 @@ func TestNameSettings(t *testing.T) {
 		t.Error("a namespace outside ALLOWED_NAMESPACES was given names")
 	}
 }
+
+// A parent that would be refused for one of its names inherits none of them:
+// handed a proxy, it would hold a device whose tags nothing corrects.
+func TestARefusedParentInheritsNothing(t *testing.T) {
+	cfg := cleanupCfg()
+	cfg.NamespaceNames = map[string][]string{"apps": {"nas"}}
+	both := exposedRoute("r", nil, "nas.example.com", "gitlab.example.com")
+	if mayInherit(cfg, both, meshHosts(httpRouteHostnames(both))) {
+		t.Error("a route that also asks for a name it does not own may inherit")
+	}
+	own := exposedRoute("r", nil, "nas.example.com")
+	if !mayInherit(cfg, own, meshHosts(httpRouteHostnames(own))) {
+		t.Error("a route with its own name may not inherit")
+	}
+}
