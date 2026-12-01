@@ -1,0 +1,73 @@
+# Security gaps and their status
+
+An independent security review answered "is this hardened
+and secure by design?" with **no**, and listed what stood in the way. This
+file is that list, with what has been done about each item. It is kept so
+that nobody has to take "hardened" on trust.
+
+A second review read those fixes and found some of them incomplete. They
+were corrected, and this file with them; the corrections themselves have had
+no review.
+
+"Fixed" means changed in code or in the shipped manifest. Nothing marked
+fixed below has yet run on a live cluster. The rows on the lease namespace
+(8) and the startup warning (13g) are tested in part only: the pieces are,
+the wiring in `main` is not.
+
+## Fixed
+
+| # | Gap | Severity | What changed |
+|---|---|---|---|
+| 1 | An `egress-target` annotation reached the forwarder's command line as written, so one annotation ran a command in a proxy pod | high | The host must be a DNS name or an IPv4 tailnet address |
+| 2a | Egress was started for every installation | medium | Off unless `EGRESS=true`. Off, an earlier proxy is left alone, and a deleted Service is still released |
+| 2b | A tailnet peer allowed to reach an egress node's SOCKS port got a proxy onto the tailnet as that node | medium | Egress proxies are made with `--shields-up`. One made by an older version has it only after it is rolled |
+| 2c | An egress target could be a name or address inside the cluster, a way round the asking namespace's NetworkPolicy | medium | The target must be a device headscale lists. A proxy already running with a refused target is reported and not removed |
+| 3 | A minted key whose Secret could not be stored stayed valid for a day, and every retry minted another; a wildcard Ingress host and an over-long parent name did it without end | medium | Withdrawn on any failure to store, in a dry run too; nothing minted for a Secret the API server would refuse; wildcard Ingress hosts skipped |
+| 4 | The VM controller deleted the Service an operator under another annotation domain kept for the same VM | medium | A Service labelled for the VM under another domain is left alone |
+| 6 | The answer to a mint was not checked: a reusable or untagged key would be stored and reported as tagged | medium | The key must be single-use with exactly the tags asked for, or it is withdrawn |
+| 7 | A compromised proxy could label its own state Secret so that the operator refused to start | low | The start-up check judges only auth-key Secrets and Deployments, which no proxy can write |
+| 8 | The start-up check ran once, before leadership, and the lease lived in the pod's namespace; `LEADER_ELECT=True` silently turned election off | low | The lease is held in the proxy namespace, the check runs again on winning it, and the setting is read strictly |
+| 9 | Other gaps in the domain guards: the reaper ignored another domain's hosts, leftovers of another domain's proxy were relabelled, an object carrying two domains' labels passed | low | Closed; leftovers are looked for before a key is minted, the serve config included |
+| 13a | `HEADSCALE_APIKEY` was set in the pod's environment beside the mounted file | low | Removed from the shipped manifest |
+| 13b | `WATCH_HTTPROUTES` and `DEFAULT_EXPOSE` accepted anything and read it as false | low | Read strictly |
+| 13c | A node id from a tenant-writable annotation went into a URL path as written | low | Only a number is sent |
+| 13d | A response body was read without limit | low | Capped at 64 MiB |
+| 13e | A rolling update could run two operators at once when the lease name changed | low | The shipped Deployment recreates its pod |
+| 13f | The namespace carried no Pod Security labels | low | `restricted` is warned about and audited. Enforcing it is a step for after every proxy is rolled |
+| 13g | An `http` `HEADSCALE_URL` sent the API key in clear text without a word | low | Warned about at start. It is still accepted |
+| 13h | The metrics endpoint was open and unauthenticated | low | Loopback unless asked otherwise. Still unauthenticated |
+| — | The Role granted verbs the code does not use | low | `patch` only where a proxy needs it, no PersistentVolumeClaim writes, leases by name |
+| — | `ALLOWED_NAMESPACES` unset meant every namespace may publish | medium | The operator does not start without it; `"*"` is how every namespace is asked for |
+| — | `TARGET_PORT` had no range check | low | One port parser, sixteen bits |
+| — | Fourteen known vulnerabilities reachable through the HTTP client (Go standard library before 1.26.11, `golang.org/x/net`, `golang.org/x/text`) | — | `go.mod` requires Go 1.26.11; `x/net` 0.62.0 |
+
+## Partly fixed
+
+| # | Gap | Severity | Done | Still open |
+|---|---|---|---|---|
+| 5 | The shipped manifest puts the proxies and the API key in one namespace, where labels decide ownership | medium | A node found by a forged key id is not deleted when it is untagged or joined on a reusable key | Ship a separate proxy namespace with its own Role. Rewrite a serve config the operator did not write. A tagged, single-use node named by a forged label can still be deleted |
+
+## Open
+
+| # | Gap | Severity | What it would take |
+|---|---|---|---|
+| — | A device in front of a shared Gateway or ingress controller is not a boundary around its hostname: whoever reaches it can ask the Gateway for any other hostname it serves | design | One listener per hostname on a Gateway kept for the mesh. Until then, publish the Service directly where a per-service ACL has to hold |
+| 2d | An egress proxy's Service and listener accept any pod in the cluster | medium | A NetworkPolicy per egress proxy admitting only the parent's namespace, and the RBAC to make it |
+| 2e | Egress nodes take `NODE_TAGS` like published devices | low | A separate default tag for egress |
+| 2f | An egress target the proxy's ACL hides from it falls back to the pod's DNS, so a device's short name could resolve to a Service in the proxy namespace | low | Resolve only through the tailnet, or a NetworkPolicy on the proxy namespace |
+| 10 | Beside another domain's objects, one refused name stops a parent's other hostnames and its finalizer, with no Event | low | An Event on the parent, and carry on with the rest |
+| 11 | A tenant can hold the single teardown slot: an egress name meeting a route's name takes it on every retry, and the brake is global | low | Derive the owner's host from the owner's record; do not count a teardown that found nothing |
+| 12 | Tailnet names are first come, first served across namespaces; a route's parentRefs are trusted without checking the Gateway accepted it | low | A per-namespace list or prefix of names |
+| 13i | No NetworkPolicy ships for the operator or the proxies | low | Ship them with the manifest |
+| — | Cluster-wide write on Services remains, for egress and published VMs | medium | A per-namespace Role for them |
+| — | The proxy's tailscale container has a writable root filesystem and no limits; the ServiceAccount token is mounted into the forwarder, which does not need it | low | Read-only root with an emptyDir for state; a projected token for the one container that needs it |
+| — | `docker.io/alpine/socat` is a third-party image with a shell | low | A forwarder built from this repository |
+| — | The image digests were not checked against their registries | low | Verify at release, and sign the released image |
+| — | The node's real tags are not compared with what was asked for when it first joins | low | Compare on first sight and report a difference |
+
+## Not security, still owed before a release
+
+- A review of the corrections made after the second review.
+- A run of all of them on a live cluster.
+- A run against headscale 0.30 once it is released: its notes change the v1 API this operator uses (expiring a key that does not exist becomes an error, revoked keys leave listings).
+- A tagged version and a published, signed image.
