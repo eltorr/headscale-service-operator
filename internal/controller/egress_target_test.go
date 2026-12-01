@@ -303,3 +303,27 @@ func TestAnEgressProxyFollowsItsTarget(t *testing.T) {
 		t.Error("a dry run repointed a running proxy")
 	}
 }
+
+// A proxy an older build made dials a name. Giving it an address is the
+// upgrade and takes its turn; done here, every such proxy would restart in the
+// first minute.
+func TestAnOlderEgressProxyWaitsItsTurn(t *testing.T) {
+	svc := egressParent()
+	w := newWorld(t, svc)
+	w.cfg.Roll, _ = NewProxyRoll("none")
+	w.mustReconcile(svc)
+	dep := w.deployment(proxyOf(svc))
+	dep.Spec.Template.Spec.Containers[1].Args[1] = forwardTo("omni.example.com", 11434)
+	if err := w.admin.Update(w.ctx, dep); err != nil {
+		t.Fatal(err)
+	}
+	w.mustReconcile(svc)
+	if got := w.deployment(proxyOf(svc)).Spec.Template.Spec.Containers[1].Args[1]; got != forwardTo("omni.example.com", 11434) {
+		t.Errorf("rewritten to %q under PROXY_ROLL=none", got)
+	}
+	for target, want := range map[string]bool{forwardTo("100.64.0.7", 80): true, forwardTo("nas", 80): false, "": false, "SOCKS5-CONNECT:100.64.0.7": false} {
+		if dialsAddress(target) != want {
+			t.Errorf("dialsAddress(%q) = %v", target, !want)
+		}
+	}
+}

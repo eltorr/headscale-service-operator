@@ -14,6 +14,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/netip"
 	"reflect"
 	"sort"
 	"strings"
@@ -566,7 +567,11 @@ func upsertDeployment(ctx context.Context, c client.Client, hs headscale.API, cf
 		restartFor(&existing, want)
 	}
 	if !retemplate && !cfg.DryRun {
-		followTarget(&existing, dep)
+		moved := followTarget(&existing, dep)
+		if moved && !templateChanged(&existing.Spec.Template, &dep.Spec.Template) && cfg.Roll.Mode() == RollOne {
+			// That was all of it: nothing is left to take a turn for.
+			cfg.Roll.forget(dep.Name)
+		}
 	}
 	if err := c.Update(ctx, &existing); err != nil {
 		if rolling {
@@ -987,7 +992,7 @@ func checkForeign(ctx context.Context, c client.Client, cfg Config, name string,
 // change and headscale's to move, and is no part of an upgrade: left for a
 // turn that may never come, the proxy would go on dialling an address that
 // may by then be another device's.
-func followTarget(existing, want *appsv1.Deployment) {
+func followTarget(existing, want *appsv1.Deployment) (moved bool) {
 	for _, w := range want.Spec.Template.Spec.Containers {
 		if w.Name != "forward" {
 			continue
@@ -995,9 +1000,26 @@ func followTarget(existing, want *appsv1.Deployment) {
 		for i := range existing.Spec.Template.Spec.Containers {
 			// The target alone: the port it listens on is part of the
 			// template, with the Service that leads to it.
-			if c := &existing.Spec.Template.Spec.Containers[i]; c.Name == "forward" && len(c.Args) == 2 && len(w.Args) == 2 {
+			//
+			// Only from one address to another. A proxy that dials a name is
+			// an older build's, and changing it is the upgrade, which takes
+			// its turn: all of them would restart at once.
+			if c := &existing.Spec.Template.Spec.Containers[i]; c.Name == "forward" && len(c.Args) == 2 && len(w.Args) == 2 && dialsAddress(c.Args[1]) {
+				moved = moved || c.Args[1] != w.Args[1]
 				c.Args[1] = w.Args[1]
 			}
 		}
 	}
+	return moved
+}
+
+// dialsAddress is whether a forwarder's target, as forwardTo writes it, is an
+// IPv4 address.
+func dialsAddress(target string) bool {
+	parts := strings.Split(target, ":")
+	if len(parts) != 5 {
+		return false
+	}
+	_, err := netip.ParseAddr(parts[3])
+	return err == nil
 }
