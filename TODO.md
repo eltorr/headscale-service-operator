@@ -9,8 +9,8 @@ A second review read those fixes and found some of them incomplete. They
 were corrected, and this file with them; the corrections themselves have had
 no review.
 
-"Fixed" means changed in code or in the shipped manifest. Nothing marked
-fixed below has yet run on a live cluster. The rows on the lease namespace
+"Fixed" means changed in code or in the shipped manifest. Most of what is
+marked fixed below has run on a throwaway cluster at most. The rows on the lease namespace
 (8) and the startup warning (13g) are tested in part only: the pieces are,
 the wiring in `main` is not.
 
@@ -33,7 +33,7 @@ the wiring in `main` is not.
 | 13c | A node id from a tenant-writable annotation went into a URL path as written | low | Only a number is sent |
 | 13d | A response body was read without limit | low | Capped at 64 MiB |
 | 13e | A rolling update could run two operators at once when the lease name changed | low | The shipped Deployment recreates its pod |
-| 13f | The namespace carried no Pod Security labels | low | `restricted` is warned about and audited. Enforcing it is a step for after every proxy is rolled |
+| 13f | The namespace carried no Pod Security labels, so whoever held the operator's token could make a privileged pod there and read the node's Secrets | high | `baseline` is enforced; `restricted` is warned about and audited. Enforcing that is a step for after every proxy is rolled |
 | 13g | An `http` `HEADSCALE_URL` sent the API key in clear text without a word | low | Warned about at start. It is still accepted |
 | 13h | The metrics endpoint was open and unauthenticated | low | Loopback unless asked otherwise. Still unauthenticated |
 | — | The Role granted verbs the code does not use | low | `patch` only where a proxy needs it, no PersistentVolumeClaim writes, leases by name |
@@ -48,8 +48,8 @@ the wiring in `main` is not.
 | # | Gap | Severity | Done | Still open |
 |---|---|---|---|---|
 | 5 | The shipped manifest puts the proxies and the API key in one namespace, where labels decide ownership | medium | A node found by a forged key id is not deleted when it is untagged or joined on a reusable key | Ship a separate proxy namespace with its own Role. Rewrite a serve config the operator did not write. A tagged, single-use node named by a forged label can still be deleted |
-| — | The operator holds an API key that is full control of the tailnet | high | A [broker](config/broker.yaml) that holds the key in headscale's own pod and does only what the operator needs, under its own limits. Reviewed twice; its last corrections are not | It is optional, and has not run against a real headscale |
-| — | The operator may write Services anywhere, headscale's own included, and could answer tailnet clients in its place | high | [A policy](config/operator-policy.yaml) that lets it write only the Services it makes, and only its own annotations and finalizers on anything else. Tested on a throwaway cluster with made-up requests | It is applied separately, has not been reviewed, and has not run with the operator itself. The right is still cluster-wide; the operator can still put its finalizer on a Service nobody published |
+| — | The operator holds an API key that is full control of the tailnet | high | A [broker](config/broker.yaml) that holds the key in headscale's own pod and does only what the operator needs, under its own limits. Reviewed three times; the last corrections are not reviewed. Run against headscale 0.29.8 on a throwaway cluster, with the operator behind it and no key of its own | It is optional, and has not run on a cluster in use. What it reads of headscale is everything the operator lists: names, addresses and tags of every device |
+| — | The operator may write Services anywhere, headscale's own included, and could answer tailnet clients in its place | high | [A policy](config/operator-policy.yaml) that lets it write only the Services it makes, only its own finalizers and status on anything else, and bindings only among its namespace's ServiceAccounts. Reviewed once; what the review found is corrected, the corrections are not reviewed. Run with the real operator on a throwaway cluster | It is applied separately, and the right is still cluster-wide; its file lists what it does not cover |
 
 ## Open
 

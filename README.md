@@ -184,14 +184,21 @@ cannot isolate hostnames behind a shared Gateway.
 ## Status
 
 One live cluster runs it on headscale 0.29.8 with tailscale 1.104.7 proxies:
-twelve services as devices of their own, the one-at-a-time roll to a new proxy
-image, teardown, retagging, and throwaway VMs in both modes. That cluster runs
-a build from **before** the hardening described in [TODO.md](TODO.md).
+twelve services as devices of their own, two VMs in agent mode, the
+one-at-a-time roll to a new proxy image, teardown and retagging. That cluster
+runs a build from part-way through the hardening described in
+[TODO.md](TODO.md), without the broker and the operator's write policy.
 
-Not yet run live: that hardening, a changed annotation domain on a fresh
-install, key renewal, the reaper outside its dry run, Ingress, and egress on
-the current build. Tests cover them offline, against an in-memory headscale
-and a Kubernetes client that enforces the RBAC in `config/deploy.yaml`.
+The whole of it, with the broker holding the key and both policies refusing,
+was run once on a throwaway cluster against the same headscale: Services, an
+Ingress, an HTTPRoute, VMs in both modes and egress as far as its proxy
+joining, each published and taken down again, and headscale restarted under an
+open connection, which held.
+
+Not yet run live: a changed annotation domain on a fresh install, key renewal,
+the reaper outside its dry run, and traffic through egress on the current
+build. Tests cover them offline, against an in-memory headscale and a
+Kubernetes client that enforces the RBAC in `config/deploy.yaml`.
 
 ## Documentation
 
