@@ -16,10 +16,24 @@
 # except for Secrets: the operator can run a pod as any of them, and hand them
 # rights over Services there.
 #
-# What it does not cover: the operator's own namespace beyond Services, where
-# it has to write freely; and a Service that carries the operator's labels
-# because somebody else put them there, which it may delete. The publish policy
-# (config/admission-policy.yaml) keeps others from writing those labels.
+# Rights over Services could be given away, so its namespace's ServiceAccounts
+# may bind only one another.
+#
+# What it does not cover:
+#   - the operator's own namespace beyond that, where it has to write freely.
+#     The namespace has to enforce Pod Security "baseline" or stricter, as
+#     config/deploy.yaml does: a privileged pod there is past every policy;
+#   - a Service that carries the operator's labels because somebody else put
+#     them there, which it may delete. The publish policy
+#     (config/admission-policy.yaml) keeps others from writing those labels;
+#   - what the Secret an agent VM joins with says: the script in it is run by
+#     the VM, so the operator is trusted by its agent VMs;
+#   - managedFields, with which it can make somebody's server-side apply
+#     conflict; how many Services of its three kinds it makes, and which free
+#     cluster address they ask for;
+#   - a published object with a spec field newer than the operator's client
+#     library, or a VM's Service to which somebody added outside addresses:
+#     the operator's own update of it is refused.
 #
 # It refuses as soon as it is applied. To see first what it would refuse,
 # change validationActions below to [Warn, Audit].
@@ -51,6 +65,10 @@ spec:
         apiVersions: ["*"]
         operations: ["CREATE", "UPDATE", "DELETE"]
         resources: ["secrets"]
+      - apiGroups: ["rbac.authorization.k8s.io"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["rolebindings"]
   matchConditions:
     - name: from-the-operators-namespace
       expression: "'system:serviceaccounts:headscale-system' in request.userInfo.?groups.orValue([])"
@@ -78,8 +96,12 @@ spec:
         [variables.lab, variables.labWas].map(l,
           'headscale.local/virtual-machine' in l ||
           (l[?'app.kubernetes.io/managed-by'].orValue('') == 'headscale-service-operator' && 'headscale.local/parent-name' in l))
+    # A VM's Service that lost its label is still the VM's, by its controller.
     - name: made
-      expression: "request.operation == 'CREATE' ? variables.marked[0] : variables.marked[1]"
+      expression: >-
+        request.operation == 'CREATE' ? variables.marked[0] :
+        (variables.marked[1] || (request.resource.resource == 'services' && oldObject.metadata.?ownerReferences.orValue([]).exists(o,
+          o.?controller.orValue(false) && o.kind == 'VirtualMachine' && o.apiVersion.startsWith('kubevirt.io/') && o.name + '-tailnet' == oldObject.metadata.name)))
     # Everybody else's annotations, labels and finalizers, left as they were.
     # On what it made, the operator may drop a label; elsewhere labelsKept holds.
     - name: foreignKept
@@ -89,10 +111,19 @@ spec:
         variables.lab.all(k, k.startsWith('headscale.local/') || k == 'app.kubernetes.io/managed-by' || variables.lab[?k] == variables.labWas[?k]) &&
         variables.fin.all(f, f.startsWith('headscale.local/') || f in variables.finWas) &&
         variables.finWas.all(f, f.startsWith('headscale.local/') || f in variables.fin)
-    - name: askedKept
+    # On what it did not make, the operator writes one annotation and two
+    # finalizers, and on a Service only while it asks to be published. Taking
+    # them off is always allowed. (An Ingress or a route may be published
+    # without asking, by DEFAULT_EXPOSE.)
+    - name: asks
+      expression: "request.resource.resource != 'services' || variables.ann[?'headscale.local/expose'].orValue('') == 'true' || 'headscale.local/egress-target' in variables.ann"
+    - name: finalizersOurs
+      expression: "variables.fin.all(f, f in variables.finWas || f in ['headscale.local/node-cleanup', 'headscale.local/published-node-cleanup'])"
+    - name: ownKept
       expression: >-
-        ['expose', 'tags', 'hostname', 'ports', 'ssh', 'mode', 'egress-target'].all(n,
-          variables.ann[?('headscale.local/' + n)] == variables.annWas[?('headscale.local/' + n)])
+        variables.fin.all(f, f in variables.finWas || variables.asks) &&
+        variables.ann.all(k, variables.ann[?k] == variables.annWas[?k] || (k == 'headscale.local/status' && variables.asks && size(variables.ann[?k].orValue('')) <= 32768)) &&
+        variables.annWas.all(k, k in variables.ann || k == 'headscale.local/status')
     - name: labelsKept
       expression: "variables.lab == variables.labWas"
     - name: specKept
@@ -116,40 +147,45 @@ spec:
         object.spec.?selector.orValue({}) == {'app': object.metadata.name}
     - name: meshAlias
       expression: >-
-        variables.reachesNothingElse && request.namespace != 'headscale-system' &&
+        variables.reachesNothingElse &&
         object.metadata.name.endsWith('-mesh') &&
         object.spec.?type.orValue('') == 'ExternalName' &&
         object.spec.?externalName.orValue('').matches('^[a-z0-9-]+[.]headscale-system[.]svc[.]cluster[.]local$') &&
-        size(variables.owners) == 1 && variables.owners[0].kind == 'Service' && variables.owners[0].name + '-mesh' == object.metadata.name
+        size(variables.owners) == 1 && variables.owners[0].apiVersion == 'v1' && variables.owners[0].kind == 'Service' && !variables.owners[0].?blockOwnerDeletion.orValue(false) && variables.owners[0].name + '-mesh' == object.metadata.name
     - name: virtualMachines
       expression: >-
-        variables.reachesNothingElse && request.namespace != 'headscale-system' &&
+        variables.reachesNothingElse &&
         variables.lab[?'headscale.local/virtual-machine'].orValue('') + '-tailnet' == object.metadata.name &&
         object.spec.?type.orValue('ClusterIP') == 'ClusterIP' &&
         (object.spec.?selector.orValue({}) == {'vm.kubevirt.io/name': variables.lab[?'headscale.local/virtual-machine'].orValue(''), 'kubevirt.io': 'virt-launcher'} ||
          (size(object.spec.?selector.orValue({})) == 0 && object.spec.?clusterIP.orValue('') == 'None' && size(object.spec.?ports.orValue([])) == 0)) &&
-        size(variables.owners) == 1 && variables.owners[0].kind == 'VirtualMachine' && variables.owners[0].name + '-tailnet' == object.metadata.name
+        size(variables.owners) == 1 && variables.owners[0].apiVersion.startsWith('kubevirt.io/') && variables.owners[0].kind == 'VirtualMachine' && !variables.owners[0].?blockOwnerDeletion.orValue(false) && variables.owners[0].name + '-tailnet' == object.metadata.name
     - name: ownShape
       expression: "variables.marked[0] && (variables.egressProxys || variables.meshAlias || variables.virtualMachines)"
     - name: nameOfOurs
       expression: "request.namespace == 'headscale-system' || request.name.endsWith('-mesh') || request.name.endsWith('-tailnet')"
   validations:
+    - expression: >-
+        request.resource.resource != 'rolebindings' ||
+        object.?subjects.orValue([]).all(s, s.kind == 'ServiceAccount' && s.?namespace.orValue('') == 'headscale-system')
+      reason: Forbidden
+      message: "ServiceAccounts of the operator's namespace bind no others"
     - expression: "request.?subResource.orValue('') == ''"
       reason: Forbidden
       message: "the operator writes no status of these objects"
-    - expression: "!(request.operation == 'CREATE' && request.resource.resource == 'services') || (variables.ownShape && variables.foreignKept)"
+    - expression: "!(request.operation == 'CREATE' && request.resource.resource == 'services') || (variables.ownShape && variables.foreignKept && variables.finalizersOurs)"
       reason: Forbidden
       message: "the operator makes only the Services of its egress proxies and of published VMs"
     - expression: >-
         !(request.operation == 'UPDATE' && request.resource.resource == 'services' && variables.made) ||
-        (variables.foreignKept && variables.marked[0] &&
+        (variables.foreignKept && variables.finalizersOurs &&
          ((variables.specKept && variables.ownersKept && variables.labelsKept) || variables.ownShape))
       reason: Forbidden
       message: "the operator keeps a Service it made as one of those it makes"
     - expression: >-
         !(request.operation == 'UPDATE' && request.resource.resource in ['services', 'ingresses', 'httproutes'] &&
           !(request.resource.resource == 'services' && variables.made)) ||
-        (variables.specKept && variables.ownersKept && variables.labelsKept && variables.foreignKept && variables.askedKept)
+        (variables.specKept && variables.ownersKept && variables.labelsKept && variables.foreignKept && variables.finalizersOurs && variables.ownKept)
       reason: Forbidden
       message: "of an object it did not make, the operator writes only its own annotations and finalizers"
     - expression: "!(request.operation == 'DELETE' && request.resource.resource == 'services') || (variables.made && variables.nameOfOurs)"
@@ -163,7 +199,7 @@ spec:
         (request.operation != 'DELETE' && object.metadata.name.endsWith('-tailnet-join') &&
          object.?type.orValue('Opaque') == 'Opaque' && variables.marked[0] && variables.made && variables.foreignKept &&
          (request.operation == 'CREATE' ?
-            (size(variables.owners) == 1 && variables.owners[0].kind == 'Service' && variables.owners[0].name + '-join' == object.metadata.name) :
+            (size(variables.owners) == 1 && variables.owners[0].apiVersion == 'v1' && variables.owners[0].kind == 'Service' && !variables.owners[0].?blockOwnerDeletion.orValue(false) && variables.owners[0].name + '-join' == object.metadata.name) :
             (variables.ownersKept && variables.labelsKept)))
       reason: Forbidden
       message: "next to a VM the operator writes only the Secret that VM joins with"

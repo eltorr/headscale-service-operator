@@ -2,7 +2,6 @@ package controller
 
 import (
 	"os"
-	"sort"
 	"strings"
 	"testing"
 )
@@ -23,6 +22,7 @@ func TestOperatorPolicyKnowsWhatTheOperatorMakes(t *testing.T) {
 		"the label of a proxy's children":   "l[?'" + LabelManaged + "'].orValue('') == '" + managedBy + "'",
 		"the parent label":                  "'" + LabelParentName + "' in l",
 		"the name of a VM's Service":        "+ '" + vmServiceSuffix + "' == object.metadata.name",
+		"bindings":                          "request.resource.resource != 'rolebindings' ||",
 		"the name of a join Secret":         "endsWith('" + vmServiceSuffix + joinSecretSuffix + "')",
 		"the owner of a join Secret":        "+ '" + joinSecretSuffix + "' == object.metadata.name",
 		"a VM's selector":                   "'vm.kubevirt.io/name'",
@@ -34,17 +34,9 @@ func TestOperatorPolicyKnowsWhatTheOperatorMakes(t *testing.T) {
 			t.Errorf("%s: the policy does not say %s", what, want)
 		}
 	}
-	_, after, _ := strings.Cut(text, "name: askedKept")
-	list, _, _ := strings.Cut(after, "].all(n,")
-	_, list, _ = strings.Cut(list, "[")
-	got := strings.Split(strings.ReplaceAll(list, "'", ""), ", ")
-	want := []string{}
-	for _, k := range []string{AnnExpose, AnnTags, AnnHostname, AnnPorts, AnnSSH, AnnMode, AnnEgressTarget} {
-		want = append(want, nameOf(k))
-	}
-	sort.Strings(got)
-	sort.Strings(want)
-	if strings.Join(got, ",") != strings.Join(want, ",") {
-		t.Errorf("the policy keeps the operator from asking for %v, people ask with %v", got, want)
+	for _, f := range []string{finalizer, publishFinalizer, AnnStatus} {
+		if !strings.Contains(text, "'"+f+"'") {
+			t.Errorf("the policy does not let the operator write %s", f)
+		}
 	}
 }

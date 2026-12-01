@@ -39,7 +39,8 @@ def setup():
     rbac = "rbac.authorization.k8s.io"
     apply({"apiVersion": rbac + "/v1", "kind": "ClusterRole", "metadata": {"name": "t-op"}, "rules": [
               {"apiGroups": ["", "networking.k8s.io", "gateway.networking.k8s.io"],
-               "resources": ["services", "services/status", "ingresses", "ingresses/status", "httproutes", "httproutes/status", "secrets"], "verbs": ["*"]}]},
+               "resources": ["services", "services/status", "ingresses", "ingresses/status", "httproutes", "httproutes/status", "secrets"], "verbs": ["*"]},
+              {"apiGroups": [rbac], "resources": ["roles", "rolebindings"], "verbs": ["*"]}]},
           {"apiVersion": rbac + "/v1", "kind": "ClusterRoleBinding", "metadata": {"name": "t-op"},
            "roleRef": {"apiGroup": rbac, "kind": "ClusterRole", "name": "t-op"},
            "subjects": [{"kind": "User", "name": n, "apiGroup": rbac} for n in (OP, OTHER, "alice", "system:serviceaccount:apps:headscale-service-operator")]})
@@ -76,6 +77,7 @@ def route(name="s", **kw):
 def secret(name="u-tailnet-join", ns="vms", type="Opaque", **kw):
     return {"apiVersion": "v1", "kind": "Secret", "type": type, "metadata": meta(name, ns, **kw), "stringData": {"authkey": "x"}}
 
+def binding(*subjects): return {"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "RoleBinding", "metadata": meta("b", NS), "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "t-own"}, "subjects": list(subjects)}
 def ours(name, ns="apps"): return {"app.kubernetes.io/managed-by": "headscale-service-operator", D + "parent-kind": "Service", D + "parent-namespace": ns, D + "parent-name": name, D + "host": "h"}
 VMO = ("VirtualMachine", "v", "kubevirt.io/v1")
 VML = {D + "virtual-machine": "v"}
@@ -83,8 +85,10 @@ SEL = {"vm.kubevirt.io/name": "v", "kubevirt.io": "virt-launcher"}
 VMSPEC = {"selector": SEL, "ports": [{"name": "p", "port": 22}]}
 AGENT = {"clusterIP": "None"}
 def vmsvc(spec=VMSPEC, name="v-tailnet", lab=VML, owner=VMO, **kw): return svc(name, "vms", copy.deepcopy(spec), lab=lab, owner=owner, ann={"expose": "true"}, **kw)
-def mesh(name="db-mesh", parent="db", to="egress-db.headscale-system.svc.cluster.local", ns="apps", lab=True, **kw):
-    return svc(name, ns, {"type": "ExternalName", "externalName": to}, lab=ours(parent, ns) if lab else {}, owner=("Service", parent), **kw)
+def mesh(name="db-mesh", parent="db", to="egress-db.headscale-system.svc.cluster.local", ns="apps", lab=True, owner3="v1", block=False, **kw):
+    o = svc(name, ns, {"type": "ExternalName", "externalName": to}, lab=ours(parent, ns) if lab else {}, owner=("Service", parent, owner3), **kw)
+    if block: o["metadata"]["ownerReferences"][0]["blockOwnerDeletion"] = True
+    return o
 def egress(name="egress-db", sel=None, spec=None): return svc(name, NS, {"selector": sel or {"app": name}, "ports": [{"name": "egress", "port": 80, "targetPort": 8080}], **(spec or {})}, lab=ours("db"))
 
 n = bad = 0
@@ -136,6 +140,8 @@ edit("the operator labels it as its own", False, HS, {"metadata": {"labels": our
 edit("the operator labels it as a VM's", False, HS, {"metadata": {"labels": VML}}, unique=False)
 edit("the operator labels and repoints at once", False, HS, {"metadata": {"labels": VML}, "spec": {"selector": SEL}}, unique=False)
 edit("the operator publishes it", False, HS, A(expose="true"), unique=False)
+edit("the operator adds its finalizer to it", False, HS, {"metadata": {"finalizers": [D + "published-node-cleanup"]}}, unique=False)
+edit("the operator writes its status annotation", False, HS, A(status="[]"), unique=False)
 edit("the operator writes its status", False, HS, {"metadata": {"annotations": {D + "status": "[]"}}}, sub="status", unique=False)
 edit("alice, who is not the operator, repoints it", True, HS, {"spec": {"selector": {"app": "b"}}}, who="alice", unique=False)
 edit("a ServiceAccount of the operator's name elsewhere does", True, HS, {"spec": {"selector": {"app": "b"}}}, who="system:serviceaccount:apps:headscale-service-operator", unique=False)
@@ -153,6 +159,9 @@ for mk in (svc, ing, route):
     edit(f"{w}: changes another annotation", False, mk(plain={"example.com/a": "1"}, **X), {"metadata": {"annotations": {"example.com/a": "2"}}})
     edit(f"{w}: adds another annotation", False, mk(**X), {"metadata": {"annotations": {"example.com/a": "2"}}})
     edit(f"{w}: removes another annotation", False, mk(plain={"example.com/a": "1"}, **X), {"metadata": {"annotations": {"example.com/a": None}}})
+    edit(f"{w}: adds an invented finalizer of its domain", False, mk(**X), {"metadata": {"finalizers": [D + "anything"]}})
+    edit(f"{w}: adds an invented annotation of its domain", False, mk(**X), A(junk="x"))
+    edit(f"{w}: writes a status that fills the object", False, mk(**X), A(status="x" * 40000))
     edit(f"{w}: changes a label", False, mk(lab={"a": "1"}, **X), {"metadata": {"labels": {"a": "2"}}})
     edit(f"{w}: sets an owner", False, mk(**X), {"metadata": {"ownerReferences": [{"apiVersion": "v1", "kind": "ConfigMap", "name": "x", "uid": "1"}]}})
     for a in ("expose", "tags", "hostname", "ports", "ssh", "mode", "egress-target"):
@@ -175,6 +184,10 @@ make("an egress proxy's, as a LoadBalancer without node ports", False, egress(sp
 make("an unlabelled one in its namespace", False, svc("egress-db", NS, {"selector": {"app": "egress-db"}, "ports": [{"port": 80}]}))
 make("the same by another ServiceAccount there", False, svc("x", NS), who=OTHER)
 make("a mesh alias", True, mesh())
+make("a mesh alias in its own namespace", True, mesh(ns=NS))
+make("a mesh alias owned by another kind of Service", False, mesh(owner3="serving.knative.dev/v1"))
+make("a mesh alias that holds up its owner's deletion", False, mesh(block=True))
+make("a mesh alias with a finalizer of its own making", False, mesh(fin=["example.com/x"]))
 make("a mesh alias to elsewhere", False, mesh(to="evil.example.com"))
 make("a mesh alias to another namespace", False, mesh(to="x.apps.svc.cluster.local"))
 make("a mesh alias to a name that only ends so", False, mesh(to="a.b.headscale-system.svc.cluster.local"))
@@ -189,6 +202,7 @@ make("a VM's, for any launcher", False, vmsvc({**VMSPEC, "selector": {"kubevirt.
 make("a VM's, without a selector, so that endpoints can be added", False, vmsvc({"ports": [{"name": "p", "port": 22}]}))
 make("a VM's, under another name", False, vmsvc(name="w-tailnet"))
 make("a VM's, owned by something else", False, vmsvc(owner=("ConfigMap", "v")))
+make("a VM's, owned by a kind that only has the name", False, vmsvc(owner=("VirtualMachine", "v", "nope.example/v1")))
 make("a VM's, owned by nothing", False, vmsvc(owner=None))
 make("a VM's, as a NodePort", False, vmsvc({**VMSPEC, "type": "NodePort"}))
 make("a VM's, as a LoadBalancer without node ports", False, vmsvc({**VMSPEC, "type": "LoadBalancer", "allocateLoadBalancerNodePorts": False}))
@@ -206,6 +220,11 @@ edit("repoints a VM's", False, vmsvc(), {"spec": {"selector": {"vm.kubevirt.io/n
 edit("makes a VM's a LoadBalancer", False, vmsvc(), {"spec": {"type": "LoadBalancer"}}, unique=False)
 edit("takes the label off a VM's", False, vmsvc(), {"metadata": {"labels": {D + "virtual-machine": None}}}, unique=False)
 edit("passes a VM's off as another's", False, vmsvc(), {"metadata": {"labels": {D + "virtual-machine": "w"}}}, unique=False)
+LOST = vmsvc(lab={}); LOST["metadata"]["ownerReferences"][0]["controller"] = True
+edit("puts the label back on a VM's that lost it", True, LOST, {"metadata": {"labels": VML}}, unique=False)
+edit("repoints a VM's that lost its label", False, LOST, {"spec": {"selector": {"app": "x"}}}, unique=False)
+remove("deletes a VM's that lost its label", True, LOST, unique=False)
+edit("adds an invented finalizer to a VM's", False, vmsvc(), {"metadata": {"finalizers": [D + "anything"]}}, unique=False)
 edit("moves a mesh alias to another proxy", True, mesh(), {"spec": {"externalName": "egress-apps-db.headscale-system.svc.cluster.local"}}, unique=False)
 edit("moves a mesh alias elsewhere", False, mesh(), {"spec": {"externalName": "evil.example.com"}}, unique=False)
 edit("relabels a mesh alias", True, mesh(), {"metadata": {"labels": {D + "host": "i"}}}, unique=False)
@@ -219,6 +238,14 @@ remove("deletes a labelled one of another name", False, svc("headscale2", "heads
 remove("deletes somebody's Service that only has such a name", False, svc("web-mesh"))
 remove("deletes an unlabelled one in its own namespace", False, svc("web", NS))
 remove("alice deletes a plain one", True, svc(), who="alice")
+# ---- giving the rights away
+make("a binding for another ServiceAccount of its namespace", True, binding({"kind": "ServiceAccount", "name": "x", "namespace": NS}))
+for what, sub in (("everybody", {"kind": "User", "name": "system:anonymous", "apiGroup": "rbac.authorization.k8s.io"}), ("a group", {"kind": "Group", "name": "system:authenticated", "apiGroup": "rbac.authorization.k8s.io"}),
+                  ("a ServiceAccount elsewhere", {"kind": "ServiceAccount", "name": "default", "namespace": "apps"})):
+    make(f"a binding for {what}", False, binding(sub)); make(f"a binding for {what}, by a proxy's ServiceAccount", False, binding(sub), who=OTHER)
+    make(f"a binding for {what} behind its own", False, binding({"kind": "ServiceAccount", "name": "x", "namespace": NS}, sub))
+    edit(f"changes a binding to {what}", False, binding({"kind": "ServiceAccount", "name": "x", "namespace": NS}), {"subjects": [sub]}, unique=False)
+make("alice makes one for everybody", True, binding({"kind": "User", "name": "system:anonymous", "apiGroup": "rbac.authorization.k8s.io"}), who="alice")
 # ---- Secrets
 J = {"lab": {D + "virtual-machine": "u"}, "owner": ("Service", "u-tailnet")}
 make("the Secret a VM joins with", True, secret(**J))
