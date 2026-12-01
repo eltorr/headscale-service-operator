@@ -7,9 +7,9 @@
 #
 # Nobody but the owner may write in this namespace: the ConfigMap below decides
 # which devices the operator may remove, and the pod holds the key. The operator
-# itself has cluster-wide write on Services, so deny it there with an admission
-# policy; it could otherwise repoint headscale's own Service and answer clients
-# in its place. `kubectl replace` of this file empties the record; apply does not.
+# itself has cluster-wide write on Services, so apply config/operator-policy.yaml;
+# it could otherwise repoint headscale's own Service and answer clients in its
+# place. `kubectl replace` of this file empties the record; apply does not.
 #
 # A device to which somebody gave a tag outside its role is refused to the
 # operator. Take it down by hand, or take the tag off.
@@ -121,14 +121,15 @@ spec:
 #         - { name: TLS_CERT_FILE, value: /etc/broker/tls/tls.crt }
 #         - { name: TLS_KEY_FILE, value: /etc/broker/tls/tls.key }
 #         - { name: POD_NAMESPACE, valueFrom: { fieldRef: { fieldPath: metadata.namespace } } }
-#       readinessProbe: { httpGet: { path: /healthz, port: 8443, scheme: HTTPS } }
+#       # No probes: in this pod the broker's could only take headscale down.
 #       volumeMounts:
 #         - { name: broker-key, mountPath: /etc/broker/key, readOnly: true }
 #         - { name: broker-tls, mountPath: /etc/broker/tls, readOnly: true }
 #         - { name: broker-api, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true }
 #   volumes:
-#     - { name: broker-key, secret: { secretName: headscale-broker-apikey } }
-#     - { name: broker-tls, secret: { secretName: headscale-broker-tls } }
+#     # optional: without them the broker does not work, and headscale still starts.
+#     - { name: broker-key, secret: { secretName: headscale-broker-apikey, optional: true } }
+#     - { name: broker-tls, secret: { secretName: headscale-broker-tls, optional: true } }
 #     # Its token for the API server, in this container alone.
 #     - name: broker-api
 #       projected:

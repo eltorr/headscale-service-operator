@@ -246,6 +246,9 @@ func (c *Client) do(ctx context.Context, method, path string, body, out any) err
 		return &APIError{Status: resp.StatusCode, Method: method, Path: path, Message: msg.Message}
 	}
 	if out == nil {
+		// Read, so that the connection is used again and not opened anew for
+		// every write.
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 		return nil
 	}
 	// An empty 2xx body is a valid answer to several calls (delete, expire);

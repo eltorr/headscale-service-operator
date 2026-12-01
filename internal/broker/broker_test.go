@@ -17,6 +17,7 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/go-logr/logr/funcr"
+	"golang.org/x/time/rate"
 
 	"github.com/eltorr/headscale-service-operator/internal/headscale"
 )
@@ -584,10 +585,22 @@ func TestAdopt(t *testing.T) {
 	if n, err := w.b.Adopt(ctx, " 9, ,41,999 "); n != 1 || err != nil || w.rec.ids["9"].Created != made || w.rec.ids["999"].ID != "" {
 		t.Errorf("%d, %v, %v", n, err, w.rec.ids)
 	}
+	// A mistake in the setting is said, and keeps neither the rest of it nor
+	// the pod from working.
+	before := len(w.rec.ids)
 	for _, bad := range []string{"70", "x", "9;10"} {
-		if _, err := w.b.Adopt(ctx, bad); err == nil {
-			t.Errorf("adopted %q", bad)
+		if n, err := w.b.Adopt(ctx, bad); n != 0 || err != nil || len(w.rec.ids) != before {
+			t.Errorf("%q: adopted %d, %v", bad, n, err)
 		}
+	}
+	for _, said := range []string{"shared key", "not a key id"} {
+		if !strings.Contains(w.log.String(), said) {
+			t.Errorf("the log does not say %q: %s", said, w.log)
+		}
+	}
+	delete(w.rec.ids, "9")
+	if n, err := w.b.Adopt(ctx, "x,70,9"); n != 1 || err != nil {
+		t.Errorf("after two mistakes: %d, %v", n, err)
 	}
 	// Adopting costs none of the hour's mints.
 	if b, _ := New(ctx, w.hs, nil, w.rec, w.b.set, logr.Discard()); !b.mints.take() {
@@ -684,4 +697,67 @@ func TestAdoptAsksNothingWhenAllIsOnRecord(t *testing.T) {
 	if _, err := w.b.Adopt(context.Background(), "41,9"); err == nil {
 		t.Error("adopted unasked")
 	}
+}
+
+// Asked for the tags it has, a device is left alone: every retag is told to
+// every other device.
+func TestARetagThatChangesNothingIsNotSent(t *testing.T) {
+	w := newWorld(t)
+	for range 50 {
+		if code, body := w.ask(t, "POST", "/api/v1/node/12/tags", "good", `{"tags":["tag:vm"]}`); code != 200 {
+			t.Fatalf("%d %s", code, body)
+		}
+	}
+	w.untouched(t)
+}
+
+func TestAnExpiredKeyIsNotExpiredAgain(t *testing.T) {
+	w := newWorld(t)
+	w.hs.raw["/api/v1/preauthkey"] = `{"preAuthKeys":[{"id":"41","createdAt":"2026-11-01T00:00:00Z","expiration":"2026-11-02T00:00:00Z"}]}`
+	if code, body := w.ask(t, "POST", "/api/v1/preauthkey/expire", "good", `{"id":"41"}`); code != 200 {
+		t.Fatalf("%d %s", code, body)
+	}
+	w.untouched(t)
+}
+
+func TestTheCallerIsHeldToAPace(t *testing.T) {
+	w := newWorld(t)
+	w.b.pace = rate.NewLimiter(rate.Every(50*time.Millisecond), 2)
+	start := time.Now()
+	for range 8 {
+		w.ask(t, "GET", "/api/v1/node", "good", "")
+	}
+	if took := time.Since(start); took < 250*time.Millisecond {
+		t.Errorf("eight requests took %s", took)
+	}
+}
+
+func TestAStrangersConnectionIsClosed(t *testing.T) {
+	w := newWorld(t)
+	for _, tok := range []string{"", "stranger"} {
+		req, _ := http.NewRequest("GET", w.url+"/api/v1/node", nil)
+		if tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != 401 || !resp.Close {
+			t.Errorf("token %q: %d, closed %t", tok, resp.StatusCode, resp.Close)
+		}
+	}
+}
+
+// A mint that had to wait long would not be done before a broker being
+// stopped has to be.
+func TestAMintThatWaitedIsAskedAgain(t *testing.T) {
+	w := newWorld(t)
+	w.b.mu.Lock()
+	go func() { time.Sleep(4200 * time.Millisecond); w.b.mu.Unlock() }()
+	if code, _ := w.ask(t, "POST", "/api/v1/preauthkey", "good", mintReq(`["tag:svc"]`, "")); code != 503 {
+		t.Errorf("answered %d", code)
+	}
+	w.untouched(t)
 }

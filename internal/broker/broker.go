@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"golang.org/x/time/rate"
 
 	"github.com/eltorr/headscale-service-operator/internal/headscale"
 )
@@ -188,6 +189,8 @@ type Broker struct {
 	mints   window
 	removes window
 	retags  window
+	// pace is on everything the caller asks, reads too.
+	pace *rate.Limiter
 }
 
 func New(ctx context.Context, hs Headscale, auth Auth, rec Record, set Settings, log logr.Logger) (*Broker, error) {
@@ -195,6 +198,7 @@ func New(ctx context.Context, hs Headscale, auth Auth, rec Record, set Settings,
 		set.Now = time.Now
 	}
 	b := &Broker{hs: hs, auth: auth, rec: rec, set: set, log: log,
+		pace:  rate.NewLimiter(20, 60),
 		reads: make(chan struct{}, 4), all: make(chan struct{}, 32),
 		mints:   window{max: set.MintsPerHour, per: time.Hour, now: set.Now},
 		removes: window{max: set.RemovalsPerTenMinutes, per: 10 * time.Minute, now: set.Now},
@@ -260,6 +264,7 @@ func (b *Broker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	token, has := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 	if !has || token == "" || len(token) > 8192 {
+		w.Header().Set("Connection", "close")
 		answer(w, http.StatusUnauthorized, errBody("no token"))
 		return
 	}
@@ -271,7 +276,15 @@ func (b *Broker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if !ok || who != b.set.Caller {
 		b.log.Info("refused a caller", "user", who)
+		// Its connection is not kept for it.
+		w.Header().Set("Connection", "close")
 		answer(w, http.StatusUnauthorized, errBody("not a caller of this broker"))
+		return
+	}
+	// headscale is asked no faster than this, whatever is asked: it shares the
+	// pod, and has the tailnet to serve.
+	if b.pace.Wait(ctx) != nil {
+		answer(w, http.StatusServiceUnavailable, errBody("busy"))
 		return
 	}
 	out, err := b.handle(ctx, r)
@@ -507,11 +520,17 @@ func (b *Broker) mint(ctx context.Context, r *http.Request) ([]byte, error) {
 	if ttl <= 0 || ttl > b.set.MaxTTL+time.Minute {
 		return nil, no("a key is valid for at most %s", b.set.MaxTTL)
 	}
+	asked := time.Now()
 	done, err := b.turn(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer done()
+	// What follows may take thirty-five seconds, and a broker being stopped
+	// has forty: one that waited long is asked again instead.
+	if time.Since(asked) > 4*time.Second {
+		return nil, &refusal{http.StatusServiceUnavailable, "busy"}
+	}
 	// From here to the record nothing the caller does stops it: a mint given
 	// up halfway would leave a live key that nobody holds and nothing knows.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 25*time.Second)
@@ -589,12 +608,16 @@ func (b *Broker) expire(ctx context.Context, r *http.Request) ([]byte, error) {
 	if err := b.ours(ctx, q.ID, time.Time{}); err != nil {
 		return nil, err
 	}
-	created, err := b.created(ctx, q.ID)
+	ks, err := b.keys(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if err := b.ours(ctx, q.ID, created); err != nil {
+	k := ks[q.ID]
+	if err := b.ours(ctx, q.ID, k.CreatedAt); err != nil {
 		return nil, err
+	}
+	if !k.Expiration.IsZero() && b.set.Now().After(k.Expiration) {
+		return []byte("{}"), nil
 	}
 	if err := b.hs.ExpirePreAuthKey(ctx, q.ID); err != nil {
 		return nil, err
@@ -684,6 +707,10 @@ func (b *Broker) retag(ctx context.Context, id string, r *http.Request) ([]byte,
 	if is != to {
 		return nil, no("a device stays in the role it was made for")
 	}
+	if sameTags(n.Tags, q.Tags) {
+		// Not headscale's to be told: it would tell every device.
+		return []byte("{}"), nil
+	}
 	// Taking a tag off only takes access away, and SSH off must not wait.
 	less := true
 	for _, t := range q.Tags {
@@ -746,12 +773,6 @@ func (b *Broker) keys(ctx context.Context) (map[string]keyView, error) {
 	return out, nil
 }
 
-// created is when headscale made the key, or zero when it lists no such key.
-func (b *Broker) created(ctx context.Context, id string) (time.Time, error) {
-	ks, err := b.keys(ctx)
-	return ks[id].CreatedAt, err
-}
-
 // Adopt puts keys minted before the broker was there on record: the owner's
 // word, given in a setting, that their devices are the operator's. Only keys
 // headscale lists, and only single-use ones.
@@ -760,7 +781,8 @@ func (b *Broker) Adopt(ctx context.Context, setting string) (int, error) {
 	for _, id := range strings.Split(setting, ",") {
 		if id = strings.TrimSpace(id); id != "" {
 			if !idRE.MatchString(id) {
-				return 0, fmt.Errorf("%q is not a key id", short(id))
+				b.log.Error(nil, "ADOPT_KEY_IDS holds something that is not a key id; it is passed over", "value", short(id))
+				continue
 			}
 			ids = append(ids, id)
 		}
@@ -788,7 +810,8 @@ func (b *Broker) Adopt(ctx context.Context, setting string) (int, error) {
 			continue
 		}
 		if k.Reusable {
-			return n, fmt.Errorf("key %s is reusable, and devices on a shared key are not the operator's", id)
+			b.log.Error(nil, "not adopted: devices on a shared key are not the operator's", "keyID", id)
+			continue
 		}
 		// Long ago, as far as the limit on mints goes.
 		if err := b.rec.Add(ctx, Entry{ID: id, Minted: time.Unix(0, 0).UTC(), Created: k.CreatedAt}); err != nil {

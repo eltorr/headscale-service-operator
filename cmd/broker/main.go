@@ -145,13 +145,10 @@ func run() error {
 				return
 			}
 		}
-		for sleep(ctx, 24*time.Hour) {
-			prune(ctx, b, log)
-		}
 	}()
 	go func() {
 		// Early too, so that restarts do not keep it from ever running.
-		if sleep(ctx, 10*time.Minute) {
+		for wait := 10 * time.Minute; sleep(ctx, wait); wait = 24 * time.Hour {
 			prune(ctx, b, log)
 		}
 	}()
@@ -168,7 +165,7 @@ func run() error {
 		b.ServeHTTP(w, r)
 	})
 	srv := &http.Server{Addr: ":8443", Handler: root, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second,
-		WriteTimeout: 45 * time.Second, IdleTimeout: 2 * time.Minute, MaxHeaderBytes: 12 << 10}
+		WriteTimeout: 45 * time.Second, IdleTimeout: 15 * time.Second, MaxHeaderBytes: 12 << 10}
 	stopped := make(chan struct{})
 	go func() {
 		defer close(stopped)
