@@ -192,6 +192,9 @@ func wipeNodeState(ctx context.Context, c client.Client, cfg Config, spec proxyS
 	case len(state.Data) == 0:
 		return nil
 	}
+	if err := refuseForeign(&state); err != nil {
+		return err
+	}
 	state.Data = nil
 	if err := c.Update(ctx, &state); err != nil {
 		return fmt.Errorf("clearing state secret: %w", err)

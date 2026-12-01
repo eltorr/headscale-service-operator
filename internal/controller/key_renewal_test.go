@@ -318,6 +318,26 @@ func TestReplacementKeyThatCannotBeStoredIsWithdrawn(t *testing.T) {
 	}
 }
 
+// A replacement whose mint is refused leaves the proxy with the node identity
+// it has: emptied first, it would have had neither.
+func TestARefusedReplacementLeavesTheNodeIdentity(t *testing.T) {
+	rw := newRenewalWorld(t, exposedIngress("nas", nil, "nas.example.com"))
+	rw.keyUsed()
+	state := rw.secret("nas-mesh-state")
+	state.Data = map[string][]byte{"_machinekey": []byte("kept")}
+	if err := rw.admin.Update(rw.ctx, state); err != nil {
+		t.Fatal(err)
+	}
+	spec := ingressProxySpec(rw.parent.(*netv1.Ingress), "nas")
+	wrong := alteredMint{rw.hs, func(k *headscale.PreAuthKey) { k.Reusable = true }}
+	if _, err := renewDeadAuthKey(rw.ctx, rw.c, wrong, rw.cfg, spec, rw.secret("nas-mesh-authkey"), rw.cfg.Tags, ""); err == nil {
+		t.Fatal("a reusable replacement was accepted")
+	}
+	if got := rw.secret("nas-mesh-state").Data["_machinekey"]; string(got) != "kept" {
+		t.Errorf("the node identity was emptied before the mint was known to be good")
+	}
+}
+
 // Headscale lists every user's keys in one answer, so the recorded key is
 // found by its id whoever it was minted under: here, under a user that
 // HEADSCALE_USER no longer names.

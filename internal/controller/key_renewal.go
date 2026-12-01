@@ -92,6 +92,9 @@ func mintKey(ctx context.Context, hs headscale.API, cfg Config, tags []string) (
 	if err != nil {
 		return nil, fmt.Errorf("mint pre-auth key: %w", err)
 	}
+	if key == nil {
+		return nil, errors.New("headscale answered a mint with no key")
+	}
 	if why := mintedWrong(key, tags); why != "" {
 		if xerr := expireMinted(ctx, hs, key); xerr != nil {
 			log.FromContext(ctx).Error(xerr, "expiring a pre-auth key that is not what was asked for; it lapses by itself", "keyID", key.ID)
@@ -144,6 +147,10 @@ func expireMinted(ctx context.Context, hs headscale.API, key *headscale.PreAuthK
 	if key == nil || key.ID == "" {
 		return errors.New("headscale returned no id for the key it minted, so the key cannot be withdrawn")
 	}
+	// The caller may be on its way out: a shutdown between the mint and the
+	// store cancels its context, and the key would stay valid for a day.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
 	return withdrawMinted(ctx, hs, key.ID)
 }
 
@@ -304,14 +311,19 @@ func renewDeadAuthKey(ctx context.Context, c client.Client, hs headscale.API, cf
 		}
 	}
 
+	// The key comes before the node state goes. A mint that fails, or whose
+	// answer is refused, then leaves the proxy as it was and not emptied.
+	fresh, err := mintReplacementKey(ctx, hs, cfg, spec, tags)
+	if err != nil {
+		return none, err
+	}
 	// The node identity in the state Secret belongs to a node headscale no
 	// longer has (or never had); with it in place tailscaled would try to
 	// come back as that node instead of registering with the new key.
 	if err := wipeNodeState(ctx, c, cfg, spec); err != nil {
-		return none, err
-	}
-	fresh, err := mintReplacementKey(ctx, hs, cfg, spec, tags)
-	if err != nil {
+		if xerr := expireMinted(ctx, hs, fresh); xerr != nil {
+			l.Error(xerr, "expiring a replacement pre-auth key that was not used; it lapses by itself", "keyID", fresh.ID)
+		}
 		return none, err
 	}
 

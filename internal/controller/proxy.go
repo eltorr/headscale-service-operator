@@ -490,6 +490,9 @@ func upsertDeployment(ctx context.Context, c client.Client, hs headscale.API, cf
 	if err := c.Get(ctx, client.ObjectKeyFromObject(dep), &existing); err != nil {
 		return nil, false, err
 	}
+	if err := refuseForeign(&existing); err != nil {
+		return nil, false, err
+	}
 	prev := existing.Spec.Template
 	existing.Labels = dep.Labels
 	existing.Spec = dep.Spec
