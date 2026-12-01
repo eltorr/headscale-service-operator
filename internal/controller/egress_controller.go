@@ -319,16 +319,29 @@ func egressAddress(cfg Config, nodes []headscale.Node, host string) (string, err
 			return "", fmt.Errorf("%q is not a name under the tailnet's domain %s", host, cfg.TailnetDomain)
 		}
 	}
+	var found []string
 	for i := range nodes {
 		if !strings.EqualFold(nodes[i].GivenName, name) {
 			continue
 		}
+		addr := ""
 		for _, a := range nodes[i].IPAddresses {
 			if ip, err := netip.ParseAddr(a); err == nil && ip.Is4() && tailnetAddresses.Contains(ip) {
-				return a, nil
+				addr = a
+				break
 			}
 		}
-		return "", fmt.Errorf("the device %q has no IPv4 tailnet address", name)
+		if addr == "" {
+			return "", fmt.Errorf("the device %q has no IPv4 tailnet address", name)
+		}
+		found = append(found, addr)
+	}
+	switch len(found) {
+	case 0:
+	case 1:
+		return found[0], nil
+	default:
+		return "", fmt.Errorf("%d devices on the tailnet are called %q; write the address", len(found), name)
 	}
 	return "", fmt.Errorf("no device on the tailnet is called %q", name)
 }

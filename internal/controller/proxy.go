@@ -565,6 +565,9 @@ func upsertDeployment(ctx context.Context, c client.Client, hs headscale.API, cf
 		// A replacement key restarts the pod on the template it has.
 		restartFor(&existing, want)
 	}
+	if !retemplate && !cfg.DryRun {
+		followTarget(&existing, dep)
+	}
 	if err := c.Update(ctx, &existing); err != nil {
 		if rolling {
 			// Not rolled after all; it must not keep the next from a turn.
@@ -977,4 +980,24 @@ func checkForeign(ctx context.Context, c client.Client, cfg Config, name string,
 		return err
 	}
 	return refuseForeign(obj)
+}
+
+// followTarget gives a running egress proxy the target it is to dial now, on
+// the template it has, whatever PROXY_ROLL says. Its target is its owner's to
+// change and headscale's to move, and is no part of an upgrade: left for a
+// turn that may never come, the proxy would go on dialling an address that
+// may by then be another device's.
+func followTarget(existing, want *appsv1.Deployment) {
+	for _, w := range want.Spec.Template.Spec.Containers {
+		if w.Name != "forward" {
+			continue
+		}
+		for i := range existing.Spec.Template.Spec.Containers {
+			// The target alone: the port it listens on is part of the
+			// template, with the Service that leads to it.
+			if c := &existing.Spec.Template.Spec.Containers[i]; c.Name == "forward" && len(c.Args) == 2 && len(w.Args) == 2 {
+				c.Args[1] = w.Args[1]
+			}
+		}
+	}
 }

@@ -266,3 +266,40 @@ func egressErr(cfg Config, nodes []headscale.Node, host string) error {
 	_, err := egressAddress(cfg, nodes, host)
 	return err
 }
+
+// Two devices of one name are not one target.
+func TestAnAmbiguousDeviceNameIsRefused(t *testing.T) {
+	nodes := []headscale.Node{{ID: "1", GivenName: "nas", IPAddresses: []string{"100.64.0.7"}}, {ID: "2", GivenName: "NAS", IPAddresses: []string{"100.64.0.8"}}}
+	if err := egressErr(Config{}, nodes, "nas"); err == nil {
+		t.Error("one of two devices was picked")
+	}
+	if err := egressErr(Config{}, nodes, "100.64.0.8"); err != nil {
+		t.Errorf("an address is not ambiguous: %v", err)
+	}
+}
+
+// A target that moved is followed even when no proxy is to be rolled, and the
+// rest of the template is left as it is.
+func TestAnEgressProxyFollowsItsTarget(t *testing.T) {
+	svc := egressParent()
+	w := newWorld(t, svc)
+	w.cfg.Roll, _ = NewProxyRoll("none")
+	w.mustReconcile(svc)
+	image := w.deployment(proxyOf(svc)).Spec.Template.Spec.Containers[0].Image
+	w.cfg.ProxyImage = "docker.io/tailscale/tailscale:v9.9.9@sha256:" + strings.Repeat("a", 64)
+	w.hs.devices[0].IPAddresses = []string{"100.64.9.77"}
+	w.mustReconcile(svc)
+	dep := w.deployment(proxyOf(svc))
+	if a := dep.Spec.Template.Spec.Containers[1].Args; !strings.HasSuffix(a[len(a)-1], ":100.64.9.77:11434") {
+		t.Errorf("still dials %q", a[len(a)-1])
+	}
+	if dep.Spec.Template.Spec.Containers[0].Image != image {
+		t.Error("the proxy was rolled onto another image under PROXY_ROLL=none")
+	}
+	w.cfg.DryRun = true
+	w.hs.devices[0].IPAddresses = []string{"100.64.9.78"}
+	_, _ = w.reconcile(svc)
+	if a := w.deployment(proxyOf(svc)).Spec.Template.Spec.Containers[1].Args; !strings.HasSuffix(a[len(a)-1], ":100.64.9.77:11434") {
+		t.Error("a dry run repointed a running proxy")
+	}
+}
