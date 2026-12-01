@@ -42,6 +42,12 @@ def setup():
          "subjects": [{"kind": "User", "name": n, "apiGroup": "rbac.authorization.k8s.io"} for n in ("alice", "bob", OP)]}]}))
     must("wait", "--for=condition=Established", "crd/httproutes.gateway.networking.k8s.io", "crd/virtualmachines.kubevirt.io", "--timeout=30s")
     for f in ("admission-policy.yaml", "examples/publishers.yaml"): must("apply", "-f", f"{HERE}/config/{f}")
+    # Shipped to report; tested refusing.
+    must("patch", "validatingadmissionpolicybinding", "headscale-publish", "--type=merge", "-p", '{"spec":{"validationActions":["Deny"]}}')
+    must("apply", "-f", "-", inp=json.dumps({"apiVersion": "v1", "kind": "List", "items": [
+        {"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "Role", "metadata": {"name": "t-all", "namespace": "apps"}, "rules": [{"apiGroups": ["*"], "resources": ["*"], "verbs": ["*"]}]},
+        {"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "RoleBinding", "metadata": {"name": "t-all", "namespace": "apps"},
+         "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "t-all"}, "subjects": [{"kind": "User", "name": "carol", "apiGroup": "rbac.authorization.k8s.io"}]}]}))
     for _ in range(60):  # the policy takes a moment to be enforced
         if not k("create", "--dry-run=server", "-f", "-", who="alice", inp=json.dumps(svc("probe", {"expose": "true"})))[0]: break
         time.sleep(1)
@@ -114,6 +120,13 @@ case("root asks for any tag", True, None, svc("s", {"expose": "true", "tags": "t
 case("bob repoints a Service carrying a tag that is not his", False, "bob", start=svc("s", {"expose": "true", "tags": "tag:infra"}), patch={"spec": {"selector": {"app": "evil"}}})
 case("bob sets the tag first and publishes later", False, "bob", start=svc("s", {"tags": "tag:infra"}), patch=A(expose="true"))
 case("alice sets a tag on an unpublished Service", False, "alice", start=svc("s"), patch=A(tags="tag:infra"))
+case("bob takes off a tag that is not his and repoints", False, "bob", start=svc("s", {"expose": "true", "tags": "tag:infra"}), patch={"metadata": {"annotations": {D + "tags": None}}, "spec": {"selector": {"app": "evil"}}})
+case("bob takes off a tag that is not his", False, "bob", start=svc("s", {"expose": "true", "tags": "tag:infra"}), patch=A(tags=None))
+case("bob swaps it for his own", False, "bob", start=svc("s", {"expose": "true", "tags": "tag:infra"}), patch=A(tags="tag:db"))
+case("bob takes off his own tag", True, "bob", start=svc("s", DB), patch=A(tags=None))
+FIVE = {"expose": "true", "tags": "tag:a,tag:b,tag:c,tag:d,tag:e"}
+case("the operator writes the status of an object with five tags", True, OP, start=svc("s", FIVE), patch=A(status="[]"))
+case("root labels an object with five tags", True, None, start=svc("s", FIVE), patch={"metadata": {"labels": {"x": "y"}}})
 # ---- what a published object leads to
 case("alice repoints a published Service", False, "alice", start=svc("s", X), patch={"spec": {"selector": {"app": "evil"}}})
 case("alice adds a port to a published Service", False, "alice", start=svc("s", X), patch={"spec": {"ports": [{"name": "p", "port": 5432}, {"name": "q", "port": 22}]}})
@@ -126,6 +139,11 @@ case("alice takes a hostname on a published Ingress", False, "alice", start=ing(
 case("bob takes a hostname on a published route", True, "bob", start=route("s", X), patch={"spec": {"hostnames": ["gitlab.example.com"]}})
 case("alice stops and starts a published VM", True, "alice", start=vm("s", X), patch={"spec": {"runStrategy": "Halted"}})
 case("alice reapplies a published Service unchanged", True, "alice", start=svc("s", X), patch={"spec": {"selector": {"app": "a"}}})
+case("alice repoints a Service whose device is still being taken down", False, "alice", start=svc("s", fin=["published-node-cleanup"]), patch={"spec": {"selector": {"app": "evil"}}})
+case("alice changes the backend of a published route", False, "alice", start=route("s", X), patch={"spec": {"rules": [{"backendRefs": [{"name": "evil"}]}]}})
+case("alice sets the default backend of a published Ingress", False, "alice", start=ing("s", X), patch={"spec": {"defaultBackend": {"service": {"name": "evil", "port": {"number": 80}}}}})
+case("a Gateway writes a published route's status", True, "alice", start=route("s", X), patch={"status": {"parents": []}}, sub="status")
+case("alice repoints a Service the operator made", False, "alice", start=svc("s", labels={"parent-name": "x"}), patch={"spec": {"type": "ExternalName", "externalName": "evil.example.com"}})
 # ---- what the operator writes
 for a in ("status", "node-id", "applied-tags", "preauth-key-id", "invented"):
     case(f"bob writes {a}", False, "bob", start=svc("s", X), patch={"metadata": {"annotations": {D + a: "1"}}})
@@ -135,6 +153,7 @@ case("bob creates a Service with the operator's label", False, "bob", svc("s", X
 case("bob removes the operator's label", False, "bob", start=svc("s", X, labels={"virtual-machine": "x"}), patch={"metadata": {"labels": {D + "virtual-machine": None}}})
 case("bob adds the operator's finalizer", False, "bob", start=svc("s", X), patch={"metadata": {"finalizers": [D + "node-cleanup"]}})
 case("bob removes the operator's finalizer", False, "bob", start=svc("s", X, fin=["node-cleanup"]), patch={"metadata": {"finalizers": None}})
+case("carol, who may do everything in apps, writes the status", False, "carol", start=svc("s", X), patch=A(status="[]"))
 case("the operator adds its finalizer", True, OP, start=svc("s", X), patch={"metadata": {"finalizers": [D + "node-cleanup"]}})
 case("the operator removes its finalizer", True, OP, start=svc("s", X, fin=["node-cleanup"]), patch={"metadata": {"finalizers": None}})
 case("the operator writes the status", True, OP, start=svc("s", X), patch=A(status="[]"))

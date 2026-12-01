@@ -6,20 +6,37 @@
 #
 #   apiGroup headscale.local
 #     resource publications, verb publish  publish an object, change what is
-#                                          published, or stop publishing it
-#     resource tags, verb use              ask for one tag (resourceNames)
-#     resource publications, verb manage   write what the operator writes; for
-#                                          the operator itself, granted below
+#                                          published, or take the annotation
+#                                          off again
+#     resource tags, verb use              ask for one tag (resourceNames);
+#                                          the operator's default tags take
+#                                          publish alone
+#     resource publications, verb manage   write what the operator writes; only
+#                                          as a ClusterRole, for the operator,
+#                                          granted below
 #
 # See config/examples/publishers.yaml. Cluster admins hold every verb and are
 # not stopped by this. Kubernetes 1.30 or newer.
 #
-# What it cannot see: who may change the pods behind a Service, or an
-# EndpointSlice. Give those rights as carefully.
+# What it does not cover, so give these rights as carefully:
+#   - deleting an object, which takes its device down;
+#   - what a published object leads to: the pods, the backing Service of an
+#     Ingress or route, an EndpointSlice, a VM's disks and boot data;
+#   - a second, unpublished route or Ingress for a published hostname, which
+#     the Gateway or ingress controller serves beside it;
+#   - DEFAULT_EXPOSE=true, which publishes objects that carry no annotation;
+#   - a Role that grants "*" on "*" in a namespace: it includes publish and
+#     every tag. And anyone who may run a pod as a ServiceAccount that holds
+#     publish, or drive a controller that writes these objects for them;
+#   - for an agent VM: root in the guest, and whoever may read the Secret its
+#     key is handed over in until it has joined.
 #
 # With ANNOTATION_DOMAIN set, replace headscale.local everywhere in this file.
-# Roll it out with validationActions [Warn, Audit] first, and change it to
-# [Deny] once nothing that should work is reported.
+# The binding below ships as [Warn, Audit]: nothing is refused, what would be is
+# reported. Change it to [Deny] once nothing that should work is. Before that,
+# check that the operator may manage:
+#   kubectl auth can-i manage publications.headscale.local \\
+#     --as system:serviceaccount:headscale-system:headscale-service-operator
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -69,9 +86,12 @@ spec:
     - name: askedChanged
       expression: "variables.asked.exists(k, variables.now[?k] != variables.was[?k])"
     # Publishing is asked for now or was: the annotation as it was counts, so
-    # that taking it off in the same update changes nothing.
+    # that taking it off in the same update changes nothing. So does the
+    # operator's finalizer, which outlives the annotation for as long as the
+    # device does: taking a device down can be held back for days.
     - name: published
       expression: >-
+        (oldObject != null && oldObject.metadata.?finalizers.orValue([]).exists(f, f.startsWith('headscale.local/'))) ||
         [variables.now, variables.was].exists(a,
           a[?'headscale.local/expose'].orValue('') == 'true' ||
           'headscale.local/egress-target' in a)
@@ -85,13 +105,15 @@ spec:
              object.spec.?ports != oldObject.spec.?ports ||
              object.spec.?type != oldObject.spec.?type ||
              object.spec.?externalName != oldObject.spec.?externalName) :
-          request.kind.kind == 'Ingress' ?
-            (object.spec.?rules != oldObject.spec.?rules ||
-             object.spec.?ingressClassName != oldObject.spec.?ingressClassName) :
-          request.kind.kind == 'HTTPRoute' ?
-            (object.spec.?hostnames != oldObject.spec.?hostnames ||
-             object.spec.?parentRefs != oldObject.spec.?parentRefs) :
+          request.kind.kind in ['Ingress', 'HTTPRoute'] ? object.?spec != oldObject.?spec :
           false)
+    # A Service the operator made and labelled: its own to point.
+    - name: operatorsRepointed
+      expression: >-
+        oldObject != null && request.kind.kind == 'Service' &&
+        oldObject.metadata.?labels.orValue({}).exists(k, k.startsWith('headscale.local/')) &&
+        (object.spec.?selector != oldObject.spec.?selector || object.spec.?ports != oldObject.spec.?ports ||
+         object.spec.?type != oldObject.spec.?type || object.spec.?externalName != oldObject.spec.?externalName)
     - name: operatorsChanged
       expression: >-
         variables.now.exists(k, k.startsWith('headscale.local/') && !(k in variables.asked) && variables.now[?k] != variables.was[?k]) ||
@@ -105,10 +127,16 @@ spec:
           (object.metadata.?finalizers.orValue([]).exists(f, f.startsWith('headscale.local/') && !(f in oldObject.metadata.?finalizers.orValue([]))) ||
            oldObject.metadata.?finalizers.orValue([]).exists(f, f.startsWith('headscale.local/') && !(f in object.metadata.?finalizers.orValue([])))))
     - name: mayManage
-      expression: "authorizer.group('headscale.local').resource('publications').namespace(request.namespace).check('manage').allowed()"
+      expression: "authorizer.group('headscale.local').resource('publications').check('manage').allowed()"
+    # The tags it has had count with the tags it asks for: the device keeps the
+    # old ones until the operator gets to change them, so taking a tag off and
+    # repointing the object would be a use of it.
+    - name: tagsNow
+      expression: "variables.now[?'headscale.local/tags'].orValue('').split(',').map(t, t.trim()).filter(t, t != '')"
+    - name: tagsWas
+      expression: "variables.was[?'headscale.local/tags'].orValue('').split(',').map(t, t.trim()).filter(t, t != '')"
     - name: tagList
-      expression: >-
-        variables.now[?'headscale.local/tags'].orValue('').split(',').map(t, t.trim()).filter(t, t != '')
+      expression: "variables.tagsNow + variables.tagsWas.filter(t, !(t in variables.tagsNow))"
     # The tags an object carries are asked about on every change that takes
     # publish, and not only when the tags change: repointing an object that
     # already carries a tag is a use of that tag.
@@ -121,13 +149,13 @@ spec:
       reason: Forbidden
       messageExpression: >-
         'publishing on the tailnet, or changing what is published, takes the verb "publish" on publications.headscale.local in the namespace ' + request.namespace
-    - expression: "!variables.operatorsChanged || variables.mayManage"
+    - expression: "!(variables.operatorsChanged || variables.operatorsRepointed) || variables.mayManage"
       reason: Forbidden
-      message: "that annotation, label or finalizer is the operator's to write"
+      message: "that annotation, label, finalizer or Service is the operator's to write"
     # One validation per tag: each may make only a few authorization checks.
-    - expression: "size(variables.tagList) <= 4"
+    - expression: "!variables.tagsAsked || variables.mayManage || size(variables.tagList) <= 4"
       reason: Invalid
-      message: "no more than four tags may be asked for"
+      message: "no more than four tags may be involved in one change, those asked for and those taken off together"
     - expression: "!variables.tagsAsked || size(variables.tagList) < 1 || variables.mayManage || authorizer.group('headscale.local').resource('tags').namespace(request.namespace).name(variables.tagList[0]).check('use').allowed()"
       reason: Forbidden
       messageExpression: "'asking for ' + variables.tagList[0] + ' takes the verb \"use\" on that name of tags.headscale.local'"
@@ -147,7 +175,7 @@ metadata:
   name: headscale-publish
 spec:
   policyName: headscale-publish
-  validationActions: [Deny]
+  validationActions: [Warn, Audit]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
