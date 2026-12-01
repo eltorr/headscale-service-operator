@@ -136,7 +136,8 @@ principles, how each is kept, and where it is not kept yet.
   `NAMESPACE_TAGS` rather than `ALLOWED_TAGS`.
 - **Tailnet names are first come, first served** until `NAMESPACE_NAMES` says
   which namespace owns which.
-- **The operator holds a headscale API key**, which is full control of the
+- **The operator holds a headscale API key** (unless you put the
+  [broker](config/broker.yaml) in front, which is new), which is full control of the
   tailnet; headscale has no narrower one. Its Service permission is
   cluster-wide and includes delete, for the egress `<name>-mesh` Services
   and a published VM's Service.
