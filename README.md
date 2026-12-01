@@ -53,6 +53,7 @@ rm apikey
 # Set the image (by digest), LOGIN_SERVER, HEADSCALE_URL, HEADSCALE_USER,
 # ALLOWED_NAMESPACES, and PUBLISH_SERVICES=true for the example below.
 kubectl apply -f config/deploy.yaml
+kubectl apply -f config/operator-policy.yaml   # Kubernetes 1.30 or newer
 ```
 
 Then publish something:
@@ -116,7 +117,7 @@ principles, how each is kept, and where it is not kept yet.
 | **Only who is allowed publishes** | An [admission policy](config/admission-policy.yaml) asks for a permission per namespace and per tag, with ordinary RBAC, and protects what the operator writes | Optional, applied separately, and reports only until you [say otherwise](config/admission-binding.yaml); its file lists what it does not cover |
 | **The asker does not choose the privilege** | Tags outside the owner's list are refused and nothing is minted | Names are first come, first served unless `NAMESPACE_NAMES` is set |
 | **Remove only what is provably ours** | Devices are deleted by the key they joined with, never by name; dry run, and a cap on teardowns | A forged label in the proxy namespace can still point at another tagged, single-use device |
-| **Least privilege** | Restricted, non-root pods; each proxy reads only its own state; permissions trimmed to what is used | Cluster-wide write on Services; one namespace for the API key and the proxies; no NetworkPolicy ships |
+| **Least privilege** | Restricted, non-root pods; each proxy reads only its own state; permissions trimmed to what is used. [A second policy](config/operator-policy.yaml) holds the operator to the Services it makes | That policy is applied separately, and without it the operator may write any Service; one namespace for the API key and the proxies; no NetworkPolicy ships |
 | **Pinned supply chain** | Images by digest, unpinned ones refused; dependencies scanned | No signed release; the egress forwarder is a third-party image |
 | **Say what happened** | Status annotation and Events on the object, every held-back action logged, no key in a log | Metrics exist but are unauthenticated, so they listen on loopback only |
 
@@ -140,7 +141,8 @@ principles, how each is kept, and where it is not kept yet.
   [broker](config/broker.yaml) in front, which is new), which is full control of the
   tailnet; headscale has no narrower one. Its Service permission is
   cluster-wide and includes delete, for the egress `<name>-mesh` Services
-  and a published VM's Service.
+  and a published VM's Service; apply
+  [config/operator-policy.yaml](config/operator-policy.yaml) to hold it to those.
 - **The proxy namespace is trusted.** The shipped manifest runs the operator,
   its API key and every proxy in one namespace, and the operator reads whose
   a proxy is from labels there. Anyone who can create pods or edit

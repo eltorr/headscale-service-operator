@@ -48,8 +48,8 @@ the wiring in `main` is not.
 | # | Gap | Severity | Done | Still open |
 |---|---|---|---|---|
 | 5 | The shipped manifest puts the proxies and the API key in one namespace, where labels decide ownership | medium | A node found by a forged key id is not deleted when it is untagged or joined on a reusable key | Ship a separate proxy namespace with its own Role. Rewrite a serve config the operator did not write. A tagged, single-use node named by a forged label can still be deleted |
-
 | — | The operator holds an API key that is full control of the tailnet | high | A [broker](config/broker.yaml) that holds the key in headscale's own pod and does only what the operator needs, under its own limits. Reviewed twice; its last corrections are not | It is optional, and has not run against a real headscale |
+| — | The operator may write Services anywhere, headscale's own included, and could answer tailnet clients in its place | high | [A policy](config/operator-policy.yaml) that lets it write only the Services it makes, and only its own annotations and finalizers on anything else. Tested on a throwaway cluster with made-up requests | It is applied separately, has not been reviewed, and has not run with the operator itself. The right is still cluster-wide; the operator can still put its finalizer on a Service nobody published |
 
 ## Open
 
@@ -63,12 +63,11 @@ the wiring in `main` is not.
 | — | Root in an agent VM may be able to rename its device (`tailscale set --hostname`), past `NAMESPACE_NAMES`. Not checked | medium | Compare the node's name with the one asked for and report or rename |
 | — | Egress nodes are not held to `NAMESPACE_NAMES` | low | Reserve the prefix, or give egress its own list |
 | — | A tag an admin took off can still be on the device when somebody with publish repoints the object; the same when a route without the tag inherits a device that has it. Until the retag | medium | Keep the old tags where the policy can see them until the device has lost them |
-| — | The operator may write Services anywhere, headscale's own included, and could answer tailnet clients in its place | high | An admission policy that keeps its Service writes to namespaces it publishes from |
 | 10 | Beside another domain's objects, one refused name stops a parent's other hostnames and its finalizer, with no Event | low | An Event on the parent, and carry on with the rest |
 | 11 | A tenant can hold the single teardown slot: an egress name meeting a route's name takes it on every retry, and the brake is global | low | Derive the owner's host from the owner's record; do not count a teardown that found nothing |
 | 12 | A route's parentRefs are trusted without checking the Gateway accepted it | low | Check the route's status |
 | 13i | No NetworkPolicy ships for the operator or the proxies | low | Ship them with the manifest |
-| — | Cluster-wide write on Services remains, for egress and published VMs | medium | A per-namespace Role for them |
+| — | Cluster-wide write on Services remains, for egress and published VMs; the policy above limits what it can be used for | low | A per-namespace Role for them |
 | — | The proxy's tailscale container has a writable root filesystem and no limits; the ServiceAccount token is mounted into the forwarder, which does not need it | low | Read-only root with an emptyDir for state; a projected token for the one container that needs it |
 | — | `docker.io/alpine/socat` is a third-party image with a shell | low | A forwarder built from this repository |
 | — | The image digests were not checked against their registries | low | Verify at release, and sign the released image |
