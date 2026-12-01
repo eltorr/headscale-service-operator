@@ -7,13 +7,16 @@ apiVersion: v1
 kind: Namespace
 metadata:
   name: headscale-system
-  # The operator and every proxy this version makes meet the restricted
-  # profile. Reported here and not enforced: PROXY_ROLL ships as "none", so a
-  # proxy made by an older version keeps its old pod template, and enforcing
-  # would keep that pod from coming back after it is next moved. Once every
-  # proxy has been rolled (or on a new install), add
+  # baseline is enforced: whoever holds the operator's token may make pods
+  # here, and a privileged one, or one with a path of the node's, reads every
+  # Secret on that node. The operator and every proxy this version makes meet
+  # restricted too. That is reported and not enforced, because PROXY_ROLL ships
+  # as "none" and a proxy made by an older version keeps its old pod template,
+  # which could then not come back after it is next moved. Once every proxy has
+  # been rolled, or on a new install, make it
   #   pod-security.kubernetes.io/enforce: restricted
   labels:
+    pod-security.kubernetes.io/enforce: baseline
     pod-security.kubernetes.io/audit: restricted
     pod-security.kubernetes.io/warn: restricted
 ---

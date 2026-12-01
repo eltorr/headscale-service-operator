@@ -202,10 +202,11 @@ func TestManifestSettings(t *testing.T) {
 	if dep.Spec.Strategy.Type != appsv1.RecreateDeploymentStrategyType {
 		t.Errorf("the operator's Deployment strategy is %q, want Recreate", dep.Spec.Strategy.Type)
 	}
-	// Not enforced while PROXY_ROLL ships as none: an older proxy's pod
-	// could not come back.
-	if strings.Contains(string(raw), "\n    pod-security.kubernetes.io/enforce:") {
-		t.Error("the manifest enforces a Pod Security profile that proxies it does not roll may not meet")
+	// No more than baseline while PROXY_ROLL ships as none: an older proxy's
+	// pod could not come back. No less, or the operator's token makes
+	// privileged pods.
+	if !strings.Contains(string(raw), "\n    pod-security.kubernetes.io/enforce: baseline\n") {
+		t.Error("the manifest enforces another Pod Security profile than baseline")
 	}
 	if !strings.Contains(string(raw), "\n    pod-security.kubernetes.io/warn: restricted") {
 		t.Error("the manifest does not report pods outside the restricted profile")
