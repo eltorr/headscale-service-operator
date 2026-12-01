@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -17,6 +18,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/go-logr/logr"
+	"golang.org/x/net/netutil"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -124,24 +127,32 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	n, err := b.Adopt(start, os.Getenv("ADOPT_KEY_IDS"))
-	if err != nil {
-		return fmt.Errorf("ADOPT_KEY_IDS: %w", err)
-	}
 	log.Info("starting", "caller", set.Caller, "audience", audience, "roles", set.Roles, "maxTTL", set.MaxTTL.String(),
-		"mintsPerHour", set.MintsPerHour, "removalsPerTenMinutes", set.RemovalsPerTenMinutes, "retagsPerTenMinutes", set.RetagsPerTenMinutes, "adopted", n, "tls", cert != "")
+		"mintsPerHour", set.MintsPerHour, "removalsPerTenMinutes", set.RemovalsPerTenMinutes, "retagsPerTenMinutes", set.RetagsPerTenMinutes, "tls", cert != "")
+	// Neither holds up the start: this container shares headscale's pod, and
+	// the tailnet must not wait for it.
 	go func() {
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(24 * time.Hour):
-			}
+		for wait := time.Second; ; wait = min(2*wait, 5*time.Minute) {
 			c, done := context.WithTimeout(ctx, time.Minute)
-			if _, err := b.Prune(c); err != nil {
-				log.Error(err, "could not tidy the record")
-			}
+			n, err := b.Adopt(c, os.Getenv("ADOPT_KEY_IDS"))
 			done()
+			if err == nil {
+				log.Info("adopted what was minted before", "new", n)
+				break
+			}
+			log.Error(err, "could not adopt the keys in ADOPT_KEY_IDS; trying again")
+			if !sleep(ctx, wait) {
+				return
+			}
+		}
+		for sleep(ctx, 24*time.Hour) {
+			prune(ctx, b, log)
+		}
+	}()
+	go func() {
+		// Early too, so that restarts do not keep it from ever running.
+		if sleep(ctx, 10*time.Minute) {
+			prune(ctx, b, log)
 		}
 	}()
 	go watchExpiry(ctx, hs)
@@ -157,16 +168,26 @@ func run() error {
 		b.ServeHTTP(w, r)
 	})
 	srv := &http.Server{Addr: ":8443", Handler: root, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second,
-		WriteTimeout: 45 * time.Second, IdleTimeout: 2 * time.Minute, MaxHeaderBytes: 32 << 10}
+		WriteTimeout: 45 * time.Second, IdleTimeout: 2 * time.Minute, MaxHeaderBytes: 12 << 10}
+	stopped := make(chan struct{})
 	go func() {
+		defer close(stopped)
 		<-ctx.Done()
-		c, done := context.WithTimeout(context.Background(), 20*time.Second)
+		// Longer than a mint takes: cut off before its record, a key would be
+		// live and unknown.
+		c, done := context.WithTimeout(context.Background(), 40*time.Second)
 		defer done()
 		_ = srv.Shutdown(c)
 	}()
+	ln, err := net.Listen("tcp", srv.Addr)
+	if err != nil {
+		return err
+	}
+	// The operator needs a handful.
+	ln = netutil.LimitListener(ln, 128)
 	if cert == "" {
 		log.Info("warning: serving without TLS")
-		err = srv.ListenAndServe()
+		err = srv.Serve(ln)
 	} else {
 		srv.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS13,
 			// Read each time, so that a renewed certificate needs no restart.
@@ -174,12 +195,31 @@ func run() error {
 				c, err := tls.LoadX509KeyPair(cert, key)
 				return &c, err
 			}}
-		err = srv.ListenAndServeTLS("", "")
+		err = srv.ServeTLS(ln, "", "")
 	}
 	if errors.Is(err, http.ErrServerClosed) {
+		<-stopped
 		return nil
 	}
 	return err
+}
+
+func prune(ctx context.Context, b *broker.Broker, log logr.Logger) {
+	c, done := context.WithTimeout(ctx, time.Minute)
+	defer done()
+	if _, err := b.Prune(c); err != nil {
+		log.Error(err, "could not tidy the record")
+	}
+}
+
+// sleep is false when there is nothing more to wait for.
+func sleep(ctx context.Context, d time.Duration) bool {
+	select {
+	case <-ctx.Done():
+		return false
+	case <-time.After(d):
+		return true
+	}
 }
 
 // watchExpiry says once a day how long the API key has left, in its last two
@@ -211,19 +251,17 @@ func watchExpiry(ctx context.Context, hs *headscale.Client) {
 	}
 }
 
-// checkURL refuses a headscale the key would reach in the clear, or through
-// anything that can be pointed elsewhere. Whoever may write Services can make
-// a Service name lead to a pod of their own; with https that pod has no
-// certificate to show, and a loopback address leads nowhere else.
+// checkURL refuses any headscale but one on loopback. Whoever may write
+// Services or routes can make a name lead to a pod of their own, with a valid
+// certificate where TLS ends at a Gateway; a loopback address leads nowhere
+// else.
 func checkURL(v string) error {
 	u, err := url.Parse(v)
 	if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || strings.Trim(u.Path, "/") != "" {
 		return errors.New("HEADSCALE_URL has to be a scheme and a host, such as http://127.0.0.1:8080")
 	}
-	ip, err := netip.ParseAddr(u.Hostname())
-	switch {
-	case u.Scheme == "https", u.Scheme == "http" && err == nil && ip.IsLoopback():
+	if ip, err := netip.ParseAddr(u.Hostname()); err == nil && ip.IsLoopback() && (u.Scheme == "http" || u.Scheme == "https") {
 		return nil
 	}
-	return fmt.Errorf("HEADSCALE_URL is %s://%s: the API key would cross the network in the clear, to whatever the name leads to. Use https, or run the broker in headscale's pod and use http://127.0.0.1", u.Scheme, u.Host)
+	return errors.New("HEADSCALE_URL does not lead to a loopback address. Run the broker in headscale's pod and use http://127.0.0.1:<port>; anywhere else, the API key crosses a network to whatever a name leads to")
 }

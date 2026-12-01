@@ -6,7 +6,13 @@
 # applied as it is, in headscale's namespace ("headscale" here).
 #
 # Nobody but the owner may write in this namespace: the ConfigMap below decides
-# which devices the operator may remove, and the pod holds the key.
+# which devices the operator may remove, and the pod holds the key. The operator
+# itself has cluster-wide write on Services, so deny it there with an admission
+# policy; it could otherwise repoint headscale's own Service and answer clients
+# in its place. `kubectl replace` of this file empties the record; apply does not.
+#
+# A device to which somebody gave a tag outside its role is refused to the
+# operator. Take it down by hand, or take the tag off.
 #
 # Moving over:
 #   1. Apply this and start the broker with ADOPT_KEY_IDS, the ids of the keys
@@ -65,8 +71,10 @@ spec:
   selector: { app: headscale }
   ports: [{ name: broker, port: 8443, targetPort: 8443 }]
 ---
-# Only the operator's pod reaches the broker's port. headscale's own ports stay
-# as they were; narrow them too where you can.
+# Only the operator's pod reaches the broker's port. A policy that selects a pod
+# closes every port it does not name, so the second rule has to name ALL that
+# headscale listens on for others; these are its defaults. Put your metrics
+# scraper in a rule of its own.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata: { name: headscale-broker, namespace: headscale }
@@ -78,9 +86,16 @@ spec:
         - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: headscale-system } }
           podSelector: { matchLabels: { app: headscale-service-operator } }
       ports: [{ port: 8443 }]
-    - ports: [{ port: 8080 }, { port: 9090 }]
+    - ports:
+        - { port: 8080 }
+        - { port: 50443 }
+        - { port: 3478, protocol: UDP }
 # ---
-# In headscale's pod (serviceAccountName: headscale-broker, one replica):
+# In headscale's pod (serviceAccountName: headscale-broker, automountServiceAccountToken:
+# false, one replica, strategy Recreate). headscale's own Service needs
+# publishNotReadyAddresses: true, so that a broker that is not ready does not
+# take the control server away from the tailnet. terminationGracePeriodSeconds
+# of 60, for a mint under way to be put on record.
 #
 #   containers:
 #     - name: broker

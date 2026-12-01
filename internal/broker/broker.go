@@ -116,9 +116,28 @@ func ParseRoles(setting string) ([]Role, error) {
 		if len(r.Required) == 0 {
 			return nil, fmt.Errorf("the role %q has no tag a device always carries", part)
 		}
+		for _, o := range out {
+			if overlap(r, o) {
+				return nil, fmt.Errorf("the role %q can be the same tags as another; a device has one role", part)
+			}
+		}
 		out = append(out, r)
 	}
 	return out, nil
+}
+
+// overlap is whether some set of tags is both roles: each has room for all the
+// other requires.
+func overlap(a, b Role) bool {
+	fits := func(a, b Role) bool {
+		for _, t := range a.Required {
+			if !slices.Contains(b.Required, t) && !slices.Contains(b.Optional, t) {
+				return false
+			}
+		}
+		return true
+	}
+	return fits(a, b) && fits(b, a)
 }
 
 func (r Role) is(tags []string) bool {
@@ -160,31 +179,23 @@ type Broker struct {
 	// reads caps what is asked of headscale at once, and all what is answered
 	// at once, whoever asks.
 	reads, all chan struct{}
-	cacheMu    sync.Mutex
-	cache      map[string]cached
 
 	// writes are one at a time: a check and the act it allows are then not
 	// interleaved with another's.
-	mu      sync.Mutex
+	mu sync.Mutex
+	// gone is what the last Prune saw without a device.
+	gone    map[string]bool
 	mints   window
 	removes window
 	retags  window
 }
-
-type cached struct {
-	body  []byte
-	until time.Time
-}
-
-// cacheFor is how long a listing is answered from memory. A write empties it.
-const cacheFor = 2 * time.Second
 
 func New(ctx context.Context, hs Headscale, auth Auth, rec Record, set Settings, log logr.Logger) (*Broker, error) {
 	if set.Now == nil {
 		set.Now = time.Now
 	}
 	b := &Broker{hs: hs, auth: auth, rec: rec, set: set, log: log,
-		reads: make(chan struct{}, 4), all: make(chan struct{}, 32), cache: map[string]cached{},
+		reads: make(chan struct{}, 4), all: make(chan struct{}, 32),
 		mints:   window{max: set.MintsPerHour, per: time.Hour, now: set.Now},
 		removes: window{max: set.RemovalsPerTenMinutes, per: 10 * time.Minute, now: set.Now},
 		retags:  window{max: set.RetagsPerTenMinutes, per: 10 * time.Minute, now: set.Now}}
@@ -363,15 +374,9 @@ type (
 	}
 )
 
-// read passes an answer on through the views above, from memory if it was
-// asked a moment ago.
+// read passes an answer on through the views above. Never from memory: the
+// operator reads the same listing twice, on purpose, before it replaces a key.
 func (b *Broker) read(ctx context.Context, path string) ([]byte, error) {
-	b.cacheMu.Lock()
-	c, hit := b.cache[path]
-	b.cacheMu.Unlock()
-	if hit && b.set.Now().Before(c.until) {
-		return c.body, nil
-	}
 	select {
 	case b.reads <- struct{}{}:
 		defer func() { <-b.reads }()
@@ -415,23 +420,7 @@ func (b *Broker) read(ctx context.Context, path string) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("reading headscale's answer: %w", err)
 	}
-	enc, err := json.Marshal(out)
-	if err != nil {
-		return nil, err
-	}
-	b.cacheMu.Lock()
-	defer b.cacheMu.Unlock()
-	if len(b.cache) > 100 {
-		clear(b.cache)
-	}
-	b.cache[path] = cached{enc, b.set.Now().Add(cacheFor)}
-	return enc, nil
-}
-
-func (b *Broker) forget() {
-	b.cacheMu.Lock()
-	defer b.cacheMu.Unlock()
-	clear(b.cache)
+	return json.Marshal(out)
 }
 
 // mask empties a key string that is not shown masked. headscale shows none
@@ -494,7 +483,7 @@ func (b *Broker) turn(ctx context.Context) (func(), error) {
 		b.mu.Unlock()
 		return nil, &refusal{http.StatusServiceUnavailable, "busy"}
 	}
-	return func() { b.forget(); b.mu.Unlock() }, nil
+	return b.mu.Unlock, nil
 }
 
 func (b *Broker) mint(ctx context.Context, r *http.Request) ([]byte, error) {
@@ -596,6 +585,10 @@ func (b *Broker) expire(ctx context.Context, r *http.Request) ([]byte, error) {
 		return nil, err
 	}
 	defer done()
+	// The record first: a listing is not for the asking with any id.
+	if err := b.ours(ctx, q.ID, time.Time{}); err != nil {
+		return nil, err
+	}
 	created, err := b.created(ctx, q.ID)
 	if err != nil {
 		return nil, err
@@ -691,7 +684,12 @@ func (b *Broker) retag(ctx context.Context, id string, r *http.Request) ([]byte,
 	if is != to {
 		return nil, no("a device stays in the role it was made for")
 	}
-	if !b.retags.take() {
+	// Taking a tag off only takes access away, and SSH off must not wait.
+	less := true
+	for _, t := range q.Tags {
+		less = less && slices.Contains(n.Tags, t)
+	}
+	if !less && !b.retags.take() {
 		return nil, &refusal{http.StatusTooManyRequests, "too many devices retagged in ten minutes"}
 	}
 	if err := b.hs.SetTags(ctx, id, q.Tags); err != nil {
@@ -767,6 +765,13 @@ func (b *Broker) Adopt(ctx context.Context, setting string) (int, error) {
 			ids = append(ids, id)
 		}
 	}
+	es, err := b.rec.All(ctx)
+	if err != nil {
+		return 0, err
+	}
+	for _, e := range es {
+		ids = slices.DeleteFunc(ids, func(id string) bool { return id == e.ID })
+	}
 	if len(ids) == 0 {
 		return 0, nil
 	}
@@ -776,11 +781,6 @@ func (b *Broker) Adopt(ctx context.Context, setting string) (int, error) {
 	}
 	n := 0
 	for _, id := range ids {
-		if _, has, err := b.rec.Get(ctx, id); err != nil {
-			return n, err
-		} else if has {
-			continue
-		}
 		k, listed := ks[id]
 		if !listed {
 			// Dropped since, with its device. The setting may outlive it.
@@ -831,20 +831,32 @@ func (b *Broker) Prune(ctx context.Context) (int, error) {
 			joined[n.PreAuthKey.ID] = true
 		}
 	}
-	// A listing in which nothing joined with any key is not believed: it
-	// would empty the record, and the devices with it out of reach.
-	if len(joined) == 0 || len(ks) == 0 {
-		return 0, errors.New("headscale lists no key, or no device that joined with one; nothing is dropped")
-	}
+	// A listing in which nothing joined with any key is not believed as to
+	// who has joined: it would put every device out of reach. A key headscale
+	// itself shows as unused and over has no device whatever is listed.
+	believed := len(joined) > 0 && len(ks) > 0
 	now := b.set.Now()
 	var drop []string
+	gone := map[string]bool{}
 	for _, e := range es {
 		k, listed := ks[e.ID]
 		// A day's grace past the key's end, for a device joining as it lapses.
-		live := listed && !k.Expiration.IsZero() && now.Before(k.Expiration.Add(24*time.Hour))
-		if !joined[e.ID] && !live && now.Sub(e.Minted) > 48*time.Hour {
+		over := listed && !k.Expiration.IsZero() && now.After(k.Expiration.Add(24*time.Hour))
+		switch {
+		case joined[e.ID] || now.Sub(e.Minted) <= 48*time.Hour:
+		case over && !k.Used:
 			drop = append(drop, e.ID)
+		case believed && (over || !listed):
+			// Seen so twice, a day apart, before it is dropped.
+			gone[e.ID] = true
+			if b.gone[e.ID] {
+				drop = append(drop, e.ID)
+			}
 		}
+	}
+	b.gone = gone
+	if !believed {
+		b.log.Error(nil, "headscale lists no key, or no device that joined with one; only keys it shows unused and over are dropped from the record")
 	}
 	if len(drop) == 0 {
 		return 0, nil

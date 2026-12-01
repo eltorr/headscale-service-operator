@@ -399,7 +399,10 @@ func TestLimits(t *testing.T) {
 	if got := count(5, func() int { c, _ := w.ask(t, "DELETE", "/api/v1/node/1", "good", ""); return c }); got != 2 {
 		t.Errorf("%d removed, want 2", got)
 	}
-	if got := count(5, func() int { c, _ := w.ask(t, "POST", "/api/v1/node/1/tags", "good", `{"tags":["tag:svc"]}`); return c }); got != 2 {
+	if got := count(5, func() int {
+		c, _ := w.ask(t, "POST", "/api/v1/node/12/tags", "good", `{"tags":["tag:vm","tag:ssh"]}`)
+		return c
+	}); got != 2 {
 		t.Errorf("%d retagged, want 2", got)
 	}
 	// A refused request takes no turn.
@@ -440,7 +443,6 @@ func TestReadsLeakNoKeyAndNoOtherUser(t *testing.T) {
 	if l := w.log.String(); strings.Contains(l, "hskey") || strings.Contains(l, "secret-token") || strings.Contains(l, "good") || !strings.Contains(l, "minted a key") {
 		t.Errorf("log: %s", l)
 	}
-	w.b.forget()
 	w.hs.err = errors.New("dial tcp 10.0.0.9:8080: refused")
 	if code, body := w.ask(t, "GET", "/api/v1/node", "good", ""); code != 502 || strings.Contains(body, "10.0.0.9") {
 		t.Errorf("%d %s", code, body)
@@ -470,7 +472,7 @@ func TestSettingsAreRefusedWhenTheyWouldMeanNothing(t *testing.T) {
 	if r, err := ParseRoles("tag:svc; tag:vm, tag:ssh? ;"); err != nil || len(r) != 2 || len(r[1].Optional) != 1 {
 		t.Error(r, err)
 	}
-	for _, bad := range []string{"svc", "tag:*", "tag:ssh?", "tag:A", "tag:svc,,tag:vm", "tag:svc tag:vm"} {
+	for _, bad := range []string{"svc", "tag:*", "tag:ssh?", "tag:A", "tag:svc,,tag:vm", "tag:svc tag:vm", "tag:vm;tag:vm,tag:ssh?", "tag:a,tag:b?;tag:b,tag:a?", "tag:svc;tag:svc"} {
 		if r, err := ParseRoles(bad); err == nil {
 			t.Errorf("%q read as %v", bad, r)
 		}
@@ -598,16 +600,88 @@ func TestPrune(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now()
 	old := now.Add(-72 * time.Hour)
-	w.rec.ids = map[string]Entry{"41": {ID: "41", Minted: old}, "gone": {ID: "gone", Minted: old}, "new": {ID: "new", Minted: now}, "live": {ID: "live", Minted: old}, "lapsed": {ID: "lapsed", Minted: old}}
-	w.hs.raw["/api/v1/preauthkey"] = fmt.Sprintf(`{"preAuthKeys":[{"id":"live","expiration":%q},{"id":"lapsed","expiration":%q},{"id":"41"}]}`, now.Add(time.Hour).Format(time.RFC3339), now.Add(-48*time.Hour).Format(time.RFC3339))
-	if n, err := w.b.Prune(ctx); n != 2 || err != nil || len(w.rec.ids) != 3 || w.rec.ids["gone"].ID != "" || w.rec.ids["lapsed"].ID != "" {
-		t.Errorf("%d, %v, %v", n, err, w.rec.ids)
+	record := func(ids ...string) {
+		w.rec.ids = map[string]Entry{}
+		for _, id := range ids {
+			w.rec.ids[id] = Entry{ID: id, Minted: old}
+		}
 	}
+	at := func(d time.Duration) string { return now.Add(d).Format(time.RFC3339) }
+	record("41", "gone", "live", "used", "unused")
+	w.rec.ids["new"] = Entry{ID: "new", Minted: now}
+	w.hs.raw["/api/v1/preauthkey"] = fmt.Sprintf(`{"preAuthKeys":[{"id":"live","expiration":%q},{"id":"used","used":true,"expiration":%q},{"id":"unused","expiration":%q},{"id":"41"}]}`, at(time.Hour), at(-48*time.Hour), at(-48*time.Hour))
+	// What has no device is dropped the second time it is seen so.
+	if n, err := w.b.Prune(ctx); n != 1 || err != nil || len(w.rec.ids) != 5 {
+		t.Errorf("first: %d, %v, %v", n, err, w.rec.ids)
+	}
+	if n, err := w.b.Prune(ctx); n != 2 || err != nil || len(w.rec.ids) != 3 {
+		t.Errorf("second: %d, %v, %v", n, err, w.rec.ids)
+	}
+	// A device that was missing from one listing is not.
+	nodes := w.hs.raw["/api/v1/node"]
+	record("41", "77")
+	w.b.gone = nil
+	_, _ = w.b.Prune(ctx)
+	w.hs.raw["/api/v1/node"] = strings.Replace(nodes, `"id":"41"`, `"id":"77"`, 1)
+	if n, _ := w.b.Prune(ctx); n != 0 || len(w.rec.ids) != 2 {
+		t.Errorf("a device missing once was given up: %v", w.rec.ids)
+	}
+	// A listing with no keyed device drops only what headscale shows unused
+	// and over, so that a record that filled up can still be emptied.
 	for _, empty := range []string{`{"nodes":[]}`, `{"nodes":[{"id":"1"}]}`, `{}`} {
-		w.rec.ids = map[string]Entry{"gone": {ID: "gone", Minted: old}}
+		record("gone", "used", "unused")
 		w.hs.raw["/api/v1/node"] = empty
-		if _, err := w.b.Prune(ctx); err == nil || len(w.rec.ids) != 1 {
+		for range 3 {
+			_, _ = w.b.Prune(ctx)
+		}
+		if len(w.rec.ids) != 2 || w.rec.ids["unused"].ID != "" {
 			t.Errorf("believed %s: %v", empty, w.rec.ids)
 		}
+	}
+}
+
+// The operator lists twice on purpose; the second must not be the first.
+func TestNothingIsAnsweredFromMemory(t *testing.T) {
+	w := newWorld(t)
+	for _, p := range []string{"/api/v1/node", "/api/v1/preauthkey"} {
+		w.ask(t, "GET", p, "good", "")
+		w.hs.raw[p] = strings.Replace(w.hs.raw[p], `"id":"41"`, `"id":"1234"`, 1)
+		if _, body := w.ask(t, "GET", p, "good", ""); !strings.Contains(body, "1234") {
+			t.Errorf("%s was answered from memory", p)
+		}
+	}
+}
+
+// SSH off takes a tag away, and is never made to wait.
+func TestTakingATagOffIsNotLimited(t *testing.T) {
+	w := newWorld(t)
+	vm := w.hs.nodes["12"]
+	for range 6 {
+		vm.Tags = []string{"tag:vm", "tag:ssh"}
+		if code, body := w.ask(t, "POST", "/api/v1/node/12/tags", "good", `{"tags":["tag:vm"]}`); code != 200 {
+			t.Fatalf("SSH off: %d %s", code, body)
+		}
+	}
+	ok := 0
+	for range 4 {
+		vm.Tags = []string{"tag:vm"}
+		if code, _ := w.ask(t, "POST", "/api/v1/node/12/tags", "good", `{"tags":["tag:vm","tag:ssh"]}`); code == 200 {
+			ok++
+		}
+	}
+	if ok != 2 {
+		t.Errorf("SSH on %d times, want the limit of 2", ok)
+	}
+}
+
+// With everything on record already, starting asks headscale nothing.
+func TestAdoptAsksNothingWhenAllIsOnRecord(t *testing.T) {
+	w := newWorld(t)
+	w.hs.err = errors.New("headscale is not up yet")
+	if n, err := w.b.Adopt(context.Background(), "41,42"); n != 0 || err != nil {
+		t.Errorf("%d, %v", n, err)
+	}
+	if _, err := w.b.Adopt(context.Background(), "41,9"); err == nil {
+		t.Error("adopted unasked")
 	}
 }
