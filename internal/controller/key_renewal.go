@@ -313,6 +313,9 @@ func renewDeadAuthKey(ctx context.Context, c client.Client, hs headscale.API, cf
 
 	// The key comes before the node state goes. A mint that fails, or whose
 	// answer is refused, then leaves the proxy as it was and not emptied.
+	if err := checkForeign(ctx, c, cfg, spec.stateSecretName(), &corev1.Secret{}); err != nil {
+		return none, err
+	}
 	fresh, err := mintReplacementKey(ctx, hs, cfg, spec, tags)
 	if err != nil {
 		return none, err
