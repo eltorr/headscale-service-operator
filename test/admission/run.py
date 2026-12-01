@@ -41,7 +41,7 @@ def setup():
          "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": "t-edit"},
          "subjects": [{"kind": "User", "name": n, "apiGroup": "rbac.authorization.k8s.io"} for n in ("alice", "bob", OP)]}]}))
     must("wait", "--for=condition=Established", "crd/httproutes.gateway.networking.k8s.io", "crd/virtualmachines.kubevirt.io", "--timeout=30s")
-    for f in ("admission-policy.yaml", "examples/publishers.yaml"): must("apply", "-f", f"{HERE}/config/{f}")
+    for f in ("admission-policy.yaml", "admission-binding.yaml", "examples/publishers.yaml"): must("apply", "-f", f"{HERE}/config/{f}")
     # Shipped to report; tested refusing.
     must("patch", "validatingadmissionpolicybinding", "headscale-publish", "--type=merge", "-p", '{"spec":{"validationActions":["Deny"]}}')
     must("apply", "-f", "-", inp=json.dumps({"apiVersion": "v1", "kind": "List", "items": [

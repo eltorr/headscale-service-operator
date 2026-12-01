@@ -24,19 +24,29 @@
 #     Ingress or route, an EndpointSlice, a VM's disks and boot data;
 #   - a second, unpublished route or Ingress for a published hostname, which
 #     the Gateway or ingress controller serves beside it;
-#   - DEFAULT_EXPOSE=true, which publishes objects that carry no annotation;
+#   - DEFAULT_EXPOSE=true, which publishes objects that carry no annotation.
+#     Once published they carry the finalizer and are guarded like the rest;
+#   - a tag an admin took off earlier, while the device still has it: the
+#     operator changes one device's tags in ten minutes, and none in a dry run;
 #   - a Role that grants "*" on "*" in a namespace: it includes publish and
 #     every tag. And anyone who may run a pod as a ServiceAccount that holds
 #     publish, or drive a controller that writes these objects for them;
 #   - for an agent VM: root in the guest, and whoever may read the Secret its
 #     key is handed over in until it has joined.
 #
+# A controller that edits the spec of published routes or Ingresses (a canary
+# controller, cert-manager's edit-in-place) needs publish too.
+#
 # With ANNOTATION_DOMAIN set, replace headscale.local everywhere in this file.
-# The binding below ships as [Warn, Audit]: nothing is refused, what would be is
-# reported. Change it to [Deny] once nothing that should work is. Before that,
-# check that the operator may manage:
-#   kubectl auth can-i manage publications.headscale.local \\
-#     --as system:serviceaccount:headscale-system:headscale-service-operator
+# This file refuses nothing by itself. config/admission-binding.yaml puts it in
+# force, and says whether what it would refuse is reported or refused. Before
+# [Deny], ask whether the operator may manage. kubectl auth can-i does not know
+# the resource and always says no; this asks the API server:
+#   kubectl create -o jsonpath={.status.allowed} -f - <<E
+#   {"apiVersion": "authorization.k8s.io/v1", "kind": "SubjectAccessReview",
+#    "spec": {"user": "system:serviceaccount:headscale-system:headscale-service-operator",
+#             "resourceAttributes": {"group": "headscale.local", "resource": "publications", "verb": "manage"}}}
+#   E
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -168,14 +178,6 @@ spec:
     - expression: "!variables.tagsAsked || size(variables.tagList) < 4 || variables.mayManage || authorizer.group('headscale.local').resource('tags').namespace(request.namespace).name(variables.tagList[3]).check('use').allowed()"
       reason: Forbidden
       messageExpression: "'asking for ' + variables.tagList[3] + ' takes the verb \"use\" on that name of tags.headscale.local'"
----
-apiVersion: admissionregistration.k8s.io/v1
-kind: ValidatingAdmissionPolicyBinding
-metadata:
-  name: headscale-publish
-spec:
-  policyName: headscale-publish
-  validationActions: [Warn, Audit]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole

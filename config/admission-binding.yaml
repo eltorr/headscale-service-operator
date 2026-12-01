@@ -1,0 +1,16 @@
+# Puts config/admission-policy.yaml in force.
+#
+# [Warn, Audit] reports what would be refused and refuses nothing. Change it to
+# [Deny] once nothing that should work is reported, and keep it so in whatever
+# applies this file: it is apart from the policy so that updating the policy
+# does not turn refusing off again.
+#
+# While it only reports, anyone may write what the operator writes. Look for
+# foreign finalizers, labels and status before changing it.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: headscale-publish
+spec:
+  policyName: headscale-publish
+  validationActions: [Warn, Audit]
