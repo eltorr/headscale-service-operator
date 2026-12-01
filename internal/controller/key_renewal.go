@@ -293,6 +293,11 @@ func renewDeadAuthKey(ctx context.Context, c client.Client, hs headscale.API, cf
 			"keyID", keyID, "keyUsed", key.Used, "keyLapsed", lapsed, "why", "no node has joined with the key, and headscale reports it as used or lapsed")
 		return none, nil
 	}
+	// Before the brake and the key: a state Secret that is another domain's
+	// stays so, and every look at it would take a turn other proxies need.
+	if err := checkForeign(ctx, c, cfg, spec.stateSecretName(), &corev1.Secret{}); err != nil {
+		return none, err
+	}
 	// However good the evidence, no more keys are replaced in a window than
 	// MAX_TEARDOWNS allows proxies to be torn down: a replacement empties
 	// the node state and restarts the pod, and the answers it rests on come
@@ -313,9 +318,6 @@ func renewDeadAuthKey(ctx context.Context, c client.Client, hs headscale.API, cf
 
 	// The key comes before the node state goes. A mint that fails, or whose
 	// answer is refused, then leaves the proxy as it was and not emptied.
-	if err := checkForeign(ctx, c, cfg, spec.stateSecretName(), &corev1.Secret{}); err != nil {
-		return none, err
-	}
 	fresh, err := mintReplacementKey(ctx, hs, cfg, spec, tags)
 	if err != nil {
 		return none, err

@@ -57,9 +57,10 @@ the wiring in `main` is not.
 | 2d | An egress proxy's Service and listener accept any pod in the cluster | medium | A NetworkPolicy per egress proxy admitting only the parent's namespace, and the RBAC to make it |
 | 2e | Egress nodes take `NODE_TAGS` like published devices | low | A separate default tag for egress |
 | — | Deleting a published object, and changing what it leads to (pods, backing Services, sibling routes, VM disks), takes no permission of its own | medium | Match DELETE with exemptions for the garbage collector and namespace controller; the rest is the namespace's own rights |
-| — | An egress proxy keeps its target when the device is gone; a reassigned address would be another device | low | Scale the proxy down when its target no longer resolves |
+| — | An egress proxy keeps its target when the device is gone or its name has become ambiguous; a reassigned address would be another device | low | Scale the proxy down when its target no longer resolves |
 | — | Root in an agent VM may be able to rename its device (`tailscale set --hostname`), past `NAMESPACE_NAMES`. Not checked | medium | Compare the node's name with the one asked for and report or rename |
 | — | Egress nodes are not held to `NAMESPACE_NAMES` | low | Reserve the prefix, or give egress its own list |
+| — | A tag an admin took off can still be on the device when somebody with publish repoints the object; the same when a route without the tag inherits a device that has it. Until the retag | medium | Keep the old tags where the policy can see them until the device has lost them |
 | 10 | Beside another domain's objects, one refused name stops a parent's other hostnames and its finalizer, with no Event | low | An Event on the parent, and carry on with the rest |
 | 11 | A tenant can hold the single teardown slot: an egress name meeting a route's name takes it on every retry, and the brake is global | low | Derive the owner's host from the owner's record; do not count a teardown that found nothing |
 | 12 | A route's parentRefs are trusted without checking the Gateway accepted it | low | Check the route's status |
