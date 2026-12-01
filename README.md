@@ -21,25 +21,10 @@
 
 ## How it works
 
-```mermaid
-flowchart LR
-    subgraph tailnet["Your tailnet"]
-        user["Your laptop"]
-        hs["headscale"]
-    end
-    subgraph cluster["Kubernetes cluster"]
-        svc["Service postgres<br/>expose: true"]
-        op["operator"]
-        proxy["proxy pod<br/>device: postgres"]
-        pods["postgres pods"]
-    end
-    op -- "1. watches" --> svc
-    op -- "2. mints a single-use,<br/>tagged key" --> hs
-    op -- "3. starts" --> proxy
-    proxy -- "4. joins with the key" --> hs
-    user == "5. connects, if the ACL allows" ==> proxy
-    proxy ==> pods
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/how-it-works-dark.svg">
+  <img alt="The operator reads the annotation on a Service, asks headscale for a single-use, tagged key and starts a proxy. The proxy joins the tailnet as a device named postgres. Your laptop connects to that device, which passes the bytes through to the Service." src="docs/images/how-it-works-light.svg">
+</picture>
 
 1. You annotate an object, in a namespace the operator is told to serve.
 2. The operator asks headscale for a key that works once and carries the tags
