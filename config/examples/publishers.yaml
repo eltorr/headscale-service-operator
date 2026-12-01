@@ -1,0 +1,24 @@
+# Lets a group publish from one namespace, under tag:db besides the operator's
+# default tags. config/admission-policy.yaml is what asks for it.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: tailnet-publishers
+  namespace: apps
+rules:
+  - apiGroups: ["headscale.local"]
+    resources: ["publications"]
+    verbs: ["publish"]
+  - apiGroups: ["headscale.local"]
+    resources: ["tags"]
+    resourceNames: ["tag:db"]
+    verbs: ["use"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: tailnet-publishers
+  namespace: apps
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: tailnet-publishers }
+subjects:
+  - { kind: Group, name: app-publishers, apiGroup: rbac.authorization.k8s.io }

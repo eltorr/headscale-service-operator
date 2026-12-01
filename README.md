@@ -113,6 +113,7 @@ principles, how each is kept, and where it is not kept yet.
 |---|---|---|
 | **Closed until opened** | It does not start until you name the namespaces that may publish. Services, VMs and egress are off by default | Ingress and HTTPRoute publishing is on; any Gateway counts until `GATEWAY_NAME` is set |
 | **One identity per service** | A single-use key per device, checked when minted and withdrawn if unused | A device's real tags are not compared with what was asked for |
+| **Only who is allowed publishes** | An [admission policy](config/admission-policy.yaml) asks for a permission per namespace and per tag, with ordinary RBAC, and protects what the operator writes | Optional, applied separately; it cannot see who may change the pods behind a Service |
 | **The asker does not choose the privilege** | Tags outside the owner's list are refused and nothing is minted | Names are first come, first served |
 | **Remove only what is provably ours** | Devices are deleted by the key they joined with, never by name; dry run, and a cap on teardowns | A forged label in the proxy namespace can still point at another tagged, single-use device |
 | **Least privilege** | Restricted, non-root pods; each proxy reads only its own state; permissions trimmed to what is used | Cluster-wide write on Services; one namespace for the API key and the proxies; no NetworkPolicy ships |
@@ -127,7 +128,8 @@ principles, how each is kept, and where it is not kept yet.
   Gateway for any other hostname it serves, so an ACL on the device's tag
   limits who reaches the Gateway, not which route they reach. Publish the
   Service directly where a per-service ACL has to mean what it says.
-- **Whoever may annotate an object in an allowed namespace may publish it**,
+- **Without the [admission policy](config/admission-policy.yaml), whoever may
+  annotate an object in an allowed namespace may publish it**,
   under any tag in `NODE_TAGS` or `ALLOWED_TAGS`. `ALLOWED_NAMESPACES` has to
   be set for the operator to start; `"*"` allows every namespace and is for a
   cluster only you can write to. Give a team its own tag with
