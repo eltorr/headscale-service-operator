@@ -534,3 +534,11 @@ func nodePath(id string) (string, error) {
 	}
 	return "/api/v1/node/" + id, nil
 }
+
+// GetRaw returns the body of a GET as headscale sent it, for the broker, which
+// passes answers on. path is the broker's own and never a caller's.
+func (c *Client) GetRaw(ctx context.Context, path string) (json.RawMessage, error) {
+	var out json.RawMessage
+	err := c.do(ctx, http.MethodGet, path, nil, &out)
+	return out, err
+}
