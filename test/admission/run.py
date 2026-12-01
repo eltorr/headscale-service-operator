@@ -30,8 +30,10 @@ def crd(group, kind, plural, ver):
                                    "schema": {"openAPIV3Schema": {"type": "object", "x-kubernetes-preserve-unknown-fields": True}}}]}}
 
 def setup():
+    # Stubs, only for what the cluster does not have: the real ones test more.
+    for c in (crd("gateway.networking.k8s.io", "HTTPRoute", "httproutes", "v1"), crd("kubevirt.io", "VirtualMachine", "virtualmachines", "v1")):
+        if not k("get", "crd", c["metadata"]["name"])[0]: must("create", "-f", "-", inp=json.dumps(c))
     must("apply", "-f", "-", inp=json.dumps({"apiVersion": "v1", "kind": "List", "items": [
-        crd("gateway.networking.k8s.io", "HTTPRoute", "httproutes", "v1"), crd("kubevirt.io", "VirtualMachine", "virtualmachines", "v1"),
         {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "apps"}}, {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "other"}},
         {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "headscale-system"}},
         {"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "ClusterRole", "metadata": {"name": "t-edit"}, "rules": [
@@ -140,7 +142,7 @@ case("bob takes a hostname on a published route", True, "bob", start=route("s", 
 case("alice stops and starts a published VM", True, "alice", start=vm("s", X), patch={"spec": {"runStrategy": "Halted"}})
 case("alice reapplies a published Service unchanged", True, "alice", start=svc("s", X), patch={"spec": {"selector": {"app": "a"}}})
 case("alice repoints a Service whose device is still being taken down", False, "alice", start=svc("s", fin=["published-node-cleanup"]), patch={"spec": {"selector": {"app": "evil"}}})
-case("alice changes the backend of a published route", False, "alice", start=route("s", X), patch={"spec": {"rules": [{"backendRefs": [{"name": "evil"}]}]}})
+case("alice changes the backend of a published route", False, "alice", start=route("s", X), patch={"spec": {"rules": [{"backendRefs": [{"name": "evil", "port": 80}]}]}})
 case("alice sets the default backend of a published Ingress", False, "alice", start=ing("s", X), patch={"spec": {"defaultBackend": {"service": {"name": "evil", "port": {"number": 80}}}}})
 case("a Gateway writes a published route's status", True, "alice", start=route("s", X), patch={"status": {"parents": []}}, sub="status")
 case("alice repoints a Service the operator made", False, "alice", start=svc("s", labels={"parent-name": "x"}), patch={"spec": {"type": "ExternalName", "externalName": "evil.example.com"}})
