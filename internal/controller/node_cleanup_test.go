@@ -524,7 +524,7 @@ func TestEgressFinalizerDeletesNodeByRecordedKeyID(t *testing.T) {
 	cfg := cleanupCfg()
 	svc := egressParent()
 	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(svc).Build()
-	hs := &fakeHeadscale{devices: []headscale.Node{{ID: "9001", GivenName: "omni"}}}
+	hs := &fakeHeadscale{devices: []headscale.Node{{ID: "9001", GivenName: "omni", IPAddresses: []string{"100.64.9.1"}}}}
 	r := &EgressReconciler{Client: c, HS: hs, Cfg: cfg}
 	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(svc)}
 

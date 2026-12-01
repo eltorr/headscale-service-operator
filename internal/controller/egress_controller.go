@@ -102,7 +102,7 @@ func (r *EgressReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		return ctrl.Result{}, nil
 	}
 
-	targetHost, targetPort, err := parseEgressTarget(svc.Annotations[AnnEgressTarget])
+	asked, targetPort, err := parseEgressTarget(svc.Annotations[AnnEgressTarget])
 	if err != nil {
 		// A malformed annotation cannot be reconciled into anything; say so
 		// where its author will look, and wait for it to be fixed rather
@@ -111,32 +111,31 @@ func (r *EgressReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		r.warn(&svc, err.Error())
 		return ctrl.Result{}, nil
 	}
-	// A name that parses is not yet a device. The tailnet's SOCKS server
-	// dials whatever it is given and falls back to the pod's own network, so
-	// "kubernetes.default", or any name that resolves inside the cluster,
-	// would make this proxy a way round the asking namespace's NetworkPolicy.
-	// The target has to be a node headscale knows.
-	nodes, lerr := hs.ListNodes(ctx)
-	if lerr != nil {
-		// Not being able to ask is no reason to stop looking after a proxy
-		// that already forwards to this very target. Anything else waits.
-		same, err := r.alreadyForwards(ctx, &svc, targetHost, targetPort)
-		if err != nil || !same {
-			return ctrl.Result{}, fmt.Errorf("listing the tailnet's nodes to check the egress target: %w", errors.Join(lerr, err))
-		}
-	} else if err := egressTargetOnTailnet(r.Cfg, nodes, targetHost); err != nil {
-		err = fmt.Errorf("egress-target %q: %w", svc.Annotations[AnnEgressTarget], err)
-		l.Info("egress target refused; looking again later, in case the device joins", "why", err.Error())
-		r.warn(&svc, err.Error())
-		return ctrl.Result{RequeueAfter: r.Cfg.ResyncInterval}, nil
-	}
-
 	// The egress node's tags decide what on the tailnet this Service's
 	// workloads can reach, so they are held to the same list as ingress
 	// proxies' and settled before anything is written.
 	want, err := requestedTags(r.Cfg, svc.Namespace, svc.Annotations)
 	if err != nil {
 		return ctrl.Result{}, refuseTags(ctx, r.Client, r.Recorder, &svc, r.Cfg, parent, err)
+	}
+
+	// A name that parses is not yet a device, and a device's name is not yet
+	// a tailnet address: the proxy's tailscale resolves only names its ACL
+	// shows it and hands the rest to the pod's DNS, where a name a tenant
+	// published on purpose can mean a Service or a host on the LAN. So the
+	// target has to be a node headscale knows, and what the forwarder dials
+	// is that node's address. With headscale unreachable there is nothing to
+	// dial by, and the proxy is left as it is until there is.
+	nodes, err := hs.ListNodes(ctx)
+	if err != nil {
+		return ctrl.Result{}, fmt.Errorf("listing the tailnet's nodes to find the egress target: %w", err)
+	}
+	targetHost, err := egressAddress(r.Cfg, nodes, asked)
+	if err != nil {
+		err = fmt.Errorf("egress-target %q: %w", svc.Annotations[AnnEgressTarget], err)
+		l.Info("egress target refused; looking again later, in case the device joins", "why", err.Error())
+		r.warn(&svc, err.Error())
+		return ctrl.Result{RequeueAfter: r.Cfg.ResyncInterval}, nil
 	}
 
 	// Workloads reach the proxy through "<name>-mesh" in this Service's own
@@ -268,36 +267,14 @@ func checkEgressHost(host string) error {
 		strings.HasSuffix(host, ".svc") || strings.HasSuffix(host, ".cluster.local") {
 		return fmt.Errorf("%q is a name inside the cluster; an egress target is a device on the tailnet", host)
 	}
-	// A last label that begins with a digit is an address written some other
-	// way ("10.0.0.300", "1.2.3", "0xa.0x60.0.1"), which a resolver may still
-	// take for one. No device or domain is named like that.
+	// A last label that is a number is an address written some other way
+	// ("10.0.0.300", "1.2.3", "0xa.0x60.0.1"), which a resolver may still take
+	// for one. "3dprinter" is a name.
 	last := host[strings.LastIndexByte(host, '.')+1:]
-	if last[0] >= '0' && last[0] <= '9' {
+	if _, err := strconv.ParseUint(last, 0, 64); err == nil || strings.Trim(last, "0123456789") == "" {
 		return fmt.Errorf("%q is not an IPv4 address", host)
 	}
 	return nil
-}
-
-// alreadyForwards is whether svc's proxy exists and is made for this target.
-func (r *EgressReconciler) alreadyForwards(ctx context.Context, svc *corev1.Service, host string, port int32) (bool, error) {
-	spec, err := egressSpecFor(ctx, r.Client, r.Cfg, svc)
-	if err != nil {
-		return false, err
-	}
-	var dep appsv1.Deployment
-	if err := r.Get(ctx, client.ObjectKey{Namespace: r.Cfg.Namespace, Name: spec.name}, &dep); err != nil {
-		return false, client.IgnoreNotFound(err)
-	}
-	if p, ok := parentOf(&dep); !ok || p != spec.parent() {
-		return false, nil
-	}
-	want := forwardTo(host, port)
-	for _, c := range dep.Spec.Template.Spec.Containers {
-		if c.Name == "forward" && len(c.Args) > 0 && c.Args[len(c.Args)-1] == want {
-			return true, nil
-		}
-	}
-	return false, nil
 }
 
 // forwardTo is the forwarder's second address: the target, through the
@@ -316,38 +293,44 @@ func (r *EgressReconciler) warn(svc *corev1.Service, msg string) {
 	}
 }
 
-// egressTargetOnTailnet says why host, which checkEgressHost has passed, is
-// not a device on this tailnet: an address no node has, or a name no node
-// goes by. A device's short name is always accepted; its full name is when
+// egressAddress is the IPv4 address of the device host names, or why host is
+// not a device on this tailnet: an address no node has, or a name no node goes
+// by. A device's short name is always accepted; its full name is when
 // TAILNET_DOMAIN says what the tailnet's names end in, because without that
 // "nas.default" cannot be told from a Service called nas in a namespace
 // called default.
-func egressTargetOnTailnet(cfg Config, nodes []headscale.Node, host string) error {
+func egressAddress(cfg Config, nodes []headscale.Node, host string) (string, error) {
 	if _, err := netip.ParseAddr(host); err == nil {
 		for i := range nodes {
 			for _, a := range nodes[i].IPAddresses {
 				if a == host {
-					return nil
+					return host, nil
 				}
 			}
 		}
-		return fmt.Errorf("no device on the tailnet has the address %s", host)
+		return "", fmt.Errorf("no device on the tailnet has the address %s", host)
 	}
 	name, domain, full := strings.Cut(host, ".")
 	if full {
 		if cfg.TailnetDomain == "" {
-			return fmt.Errorf("%q is a full name, and the operator has not been told the tailnet's domain; write the device's short name %q, or set TAILNET_DOMAIN", host, name)
+			return "", fmt.Errorf("%q is a full name, and the operator has not been told the tailnet's domain; write the device's short name %q, or set TAILNET_DOMAIN", host, name)
 		}
 		if domain != cfg.TailnetDomain {
-			return fmt.Errorf("%q is not a name under the tailnet's domain %s", host, cfg.TailnetDomain)
+			return "", fmt.Errorf("%q is not a name under the tailnet's domain %s", host, cfg.TailnetDomain)
 		}
 	}
 	for i := range nodes {
-		if strings.EqualFold(nodes[i].GivenName, name) {
-			return nil
+		if !strings.EqualFold(nodes[i].GivenName, name) {
+			continue
 		}
+		for _, a := range nodes[i].IPAddresses {
+			if ip, err := netip.ParseAddr(a); err == nil && ip.Is4() && tailnetAddresses.Contains(ip) {
+				return a, nil
+			}
+		}
+		return "", fmt.Errorf("the device %q has no IPv4 tailnet address", name)
 	}
-	return fmt.Errorf("no device on the tailnet is called %q", name)
+	return "", fmt.Errorf("no device on the tailnet is called %q", name)
 }
 
 // noHostnames is what an egress proxy publishes: it is dialled from inside

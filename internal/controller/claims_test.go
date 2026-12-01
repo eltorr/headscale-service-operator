@@ -475,7 +475,7 @@ func TestEgressProxiesAreNamedForNamespaceAndService(t *testing.T) {
 	dev := egressIn("dev", "ollama")
 	dev.Annotations[AnnEgressTarget] = "other.example.com:8080"
 	w := newWorld(t, apps, dev)
-	w.hs.devices = append(w.hs.devices, headscale.Node{ID: "9002", GivenName: "other"})
+	w.hs.devices = append(w.hs.devices, headscale.Node{ID: "9002", GivenName: "other", IPAddresses: []string{"100.64.9.2"}})
 
 	w.mustReconcile(apps)
 	w.joined("2", "egress-apps-ollama")
@@ -486,8 +486,8 @@ func TestEgressProxiesAreNamedForNamespaceAndService(t *testing.T) {
 		t.Fatalf("minted %d keys, want one per Service", len(w.hs.keys))
 	}
 	for name, target := range map[string]string{
-		"egress-apps-ollama": "omni.example.com:11434",
-		"egress-dev-ollama":  "other.example.com:8080",
+		"egress-apps-ollama": "100.64.9.1:11434",
+		"egress-dev-ollama":  "100.64.9.2:8080",
 	} {
 		dep := w.deployment(name)
 		if dep == nil {
@@ -531,7 +531,7 @@ func legacyEgressChildren(cfg Config, svc *corev1.Service, keyID string) []clien
 		buildProxyServiceAccount(cfg, spec),
 		buildProxyRole(cfg, spec),
 		buildProxyRoleBinding(cfg, spec),
-		buildEgressDeployment(cfg, spec, spec.authKeySecretName(), "omni.example.com", 11434),
+		buildEgressDeployment(cfg, spec, spec.authKeySecretName(), "100.64.9.1", 11434),
 		buildEgressProxyService(cfg, spec, 11434),
 		buildMeshService(cfg, svc, spec),
 	}

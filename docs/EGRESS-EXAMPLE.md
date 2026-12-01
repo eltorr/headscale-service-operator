@@ -26,10 +26,9 @@ metadata:
   name: ollama                # consumers will dial <name>-mesh
   namespace: ai-apps          # wherever the CONSUMERS live
   annotations:
-    # required trigger: <mesh-hostname>:<port>. The hostname is resolved
-    # INSIDE the tailnet (MagicDNS via the proxy's tailscaled), so it needs
-    # no cluster DNS entry at all.
-    headscale.local/egress-target: "gpu-box.example.com:11434"
+    # required trigger: <device>:<port>. The operator looks the device up in
+    # headscale and the proxy dials its address, so no DNS is involved.
+    headscale.local/egress-target: "gpu-box:11434"
     # optional: ACL identity for this path; defaults to NODE_TAGS (tag:svc)
     headscale.local/tags: "tag:svc"
 spec:
@@ -86,9 +85,6 @@ mesh node (finalizer + label parentage).
   Warning on the Service: names inside the cluster, public names, addresses
   behind a subnet router, IPv6 literals. The operator looks again later, in
   case the device joins.
-- A device the proxy's own ACL does not let it see is not in its tailscale's
-  view of the tailnet, and the name then falls back to the pod's DNS. Give
-  the proxy's tag access to the target before annotating the Service.
 - The proxy's Service is a ClusterIP anyone in the cluster can dial. Whoever
   reaches it reaches the tailnet device as the proxy's node. Put a
   NetworkPolicy on the proxy namespace that admits only the namespaces meant

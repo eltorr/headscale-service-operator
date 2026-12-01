@@ -349,7 +349,7 @@ func (rp *Reaper) parents(ctx context.Context) (*liveParents, error) {
 	for i := range services.Items {
 		svc := &services.Items[i]
 		p.services[client.ObjectKeyFromObject(svc)] = svc
-		if serviceClaim(svc) != nil {
+		if p.cfg.Egress && serviceClaim(svc) != nil {
 			p.exposing++
 		}
 		// Published on the tailnet, which is a claim of its own; a Service

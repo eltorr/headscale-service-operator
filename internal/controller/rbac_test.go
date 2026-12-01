@@ -381,7 +381,7 @@ func TestFinalizersReleaseUnderShippedRBAC(t *testing.T) {
 	t.Run("egress Service", func(t *testing.T) {
 		svc := egressParent()
 		c, admin, denied := rbac.enforcing(t, testScheme(t), svc)
-		hs := &fakeHeadscale{devices: []headscale.Node{{ID: "9001", GivenName: "omni"}}}
+		hs := &fakeHeadscale{devices: []headscale.Node{{ID: "9001", GivenName: "omni", IPAddresses: []string{"100.64.9.1"}}}}
 		r := &EgressReconciler{Client: c, HS: hs, Cfg: cfg}
 		req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(svc)}
 

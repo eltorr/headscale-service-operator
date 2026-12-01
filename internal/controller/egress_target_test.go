@@ -39,7 +39,7 @@ func TestEgressTargetCannotCarryMoreThanAHost(t *testing.T) {
 // make the proxy namespace a relay round the asking namespace's NetworkPolicy.
 func TestEgressTargetIsADeviceOnTheTailnet(t *testing.T) {
 	for _, v := range []string{
-		"nas:5432", "nas.tail.example.com:443", "db-1.example.net:5432",
+		"nas:5432", "3dprinter:80", "7700x:22", "nas.tail.example.com:443", "db-1.example.net:5432",
 		"100.64.0.7:11434", "100.127.255.254:22",
 	} {
 		if _, _, err := parseEgressTarget(v); err != nil {
@@ -122,26 +122,26 @@ func TestEgressTargetIsReadAsDNSReadsIt(t *testing.T) {
 // headscale knows is a target, by its short name, its address, or its full
 // name under the tailnet's own domain.
 func TestOnlyADeviceOnTheTailnetIsATarget(t *testing.T) {
-	nodes := []headscale.Node{{ID: "1", GivenName: "nas", IPAddresses: []string{"100.64.0.7", "fd7a:115c:a1e0::7"}}}
+	nodes := []headscale.Node{{ID: "1", GivenName: "nas", IPAddresses: []string{"fd7a:115c:a1e0::7", "100.64.0.7"}}, {ID: "2", GivenName: "3dprinter", IPAddresses: []string{"100.64.0.9"}}, {ID: "3", GivenName: "lanbox", IPAddresses: []string{"192.168.1.9"}}}
 	with, without := Config{TailnetDomain: "tail.example.com"}, Config{}
-	for _, host := range []string{"nas", "100.64.0.7"} {
+	for _, host := range []string{"nas", "100.64.0.7", "3dprinter"} {
 		for _, cfg := range []Config{with, without} {
-			if err := egressTargetOnTailnet(cfg, nodes, host); err != nil {
+			if err := egressErr(cfg, nodes, host); err != nil {
 				t.Errorf("%q refused: %v", host, err)
 			}
 		}
 	}
-	if err := egressTargetOnTailnet(with, nodes, "nas.tail.example.com"); err != nil {
+	if err := egressErr(with, nodes, "nas.tail.example.com"); err != nil {
 		t.Errorf("the device's full name was refused: %v", err)
 	}
-	for _, host := range []string{"kubernetes", "kubernetes.default", "nas.default", "db.prod", "metadata.google.internal", "nas.example.com", "nas.evil.tail.example.com", "printer.tail.example.com", "100.64.0.8"} {
+	for _, host := range []string{"lanbox", "kubernetes", "kubernetes.default", "nas.default", "db.prod", "metadata.google.internal", "nas.example.com", "nas.evil.tail.example.com", "printer.tail.example.com", "100.64.0.8"} {
 		for _, cfg := range []Config{with, without} {
-			if err := egressTargetOnTailnet(cfg, nodes, host); err == nil {
+			if err := egressErr(cfg, nodes, host); err == nil {
 				t.Errorf("%q was accepted (TAILNET_DOMAIN=%q)", host, cfg.TailnetDomain)
 			}
 		}
 	}
-	if err := egressTargetOnTailnet(without, nodes, "nas.tail.example.com"); err == nil || !strings.Contains(err.Error(), "TAILNET_DOMAIN") {
+	if err := egressErr(without, nodes, "nas.tail.example.com"); err == nil || !strings.Contains(err.Error(), "TAILNET_DOMAIN") {
 		t.Errorf("a full name without TAILNET_DOMAIN: want a refusal naming the setting, got %v", err)
 	}
 }
@@ -174,30 +174,50 @@ func TestEgressToAClusterNameIsRefusedAndReported(t *testing.T) {
 	}
 }
 
-// Not being able to list nodes stops a new target and not an existing proxy.
-func TestAnUnreachableHeadscaleDoesNotStopAnExistingEgressProxy(t *testing.T) {
+// With headscale unreachable there is no address to dial: nothing is made and
+// an existing proxy is left as it is.
+func TestAnUnreachableHeadscaleChangesNoEgressProxy(t *testing.T) {
 	svc := egressParent()
 	w := newWorld(t, svc)
 	w.hs.listErr = errors.New("headscale is down")
 	if _, err := w.reconcile(svc); err == nil || len(w.hs.keys) != 0 {
-		t.Fatalf("a new proxy was made unchecked: %v, %d keys", err, len(w.hs.keys))
+		t.Fatalf("a proxy was made unchecked: %v, %d keys", err, len(w.hs.keys))
 	}
 	w.hs.listErr = nil
 	w.mustReconcile(svc)
-	same, err := (&EgressReconciler{Client: w.c, Cfg: w.cfg}).alreadyForwards(w.ctx, svc, "omni.example.com", 11434)
-	if err != nil || !same {
-		t.Errorf("the proxy just made is not recognised: %v, %v", same, err)
-	}
-	if same, err := (&EgressReconciler{Client: w.c, Cfg: w.cfg}).alreadyForwards(w.ctx, svc, "kubernetes.default", 443); err != nil || same {
-		t.Errorf("another target is taken for the proxy's: %v, %v", same, err)
-	}
+	before := w.deployment(proxyOf(svc)).ResourceVersion
 	w.hs.listErr = errors.New("headscale is down")
-	if err := w.c.Delete(w.ctx, w.deploymentServiceAccount(svc)); err != nil {
-		t.Fatal(err)
+	if _, err := w.reconcile(svc); err == nil || w.deployment(proxyOf(svc)).ResourceVersion != before {
+		t.Errorf("the existing proxy was changed: %v", err)
 	}
-	_, _ = w.reconcile(svc)
-	if w.deploymentServiceAccountGone(svc) {
-		t.Error("the existing proxy was not kept up while headscale was unreachable")
+}
+
+// The forwarder dials the node's address and never its name: a name the
+// proxy's ACL hides is looked up in the pod's DNS.
+func TestTheForwarderDialsAnAddress(t *testing.T) {
+	svc := egressParent()
+	w := newWorld(t, svc)
+	w.mustReconcile(svc)
+	for _, c := range w.deployment(proxyOf(svc)).Spec.Template.Spec.Containers {
+		if c.Name == "forward" && !strings.HasSuffix(c.Args[len(c.Args)-1], ":100.64.9.1:11434") {
+			t.Errorf("dials %q", c.Args[len(c.Args)-1])
+		}
+	}
+}
+
+// A namespace that may not publish learns nothing about what is on the
+// tailnet, and costs headscale nothing.
+func TestARefusedNamespaceIsNotToldWhichDevicesExist(t *testing.T) {
+	for _, target := range []string{"omni:80", "nosuchdevice:80"} {
+		svc := egressParent()
+		svc.Annotations[AnnEgressTarget] = target
+		w := newWorld(t, svc)
+		w.cfg.AllowedNamespaces = []string{"elsewhere"}
+		_, _ = w.reconcile(svc)
+		ev := w.drainEvents()
+		if len(ev) != 1 || !strings.Contains(ev[0], ReasonNamespaceRefused) || w.hs.nodeLists != 0 {
+			t.Errorf("%s: events %q, %d listings", target, ev, w.hs.nodeLists)
+		}
 	}
 }
 
@@ -242,11 +262,7 @@ func TestEgressOffLeavesProxiesAndReleasesDeletedServices(t *testing.T) {
 	}
 }
 
-func (w *world) deploymentServiceAccount(svc *corev1.Service) *corev1.ServiceAccount {
-	return &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Namespace: w.cfg.Namespace, Name: proxyOf(svc)}}
-}
-
-func (w *world) deploymentServiceAccountGone(svc *corev1.Service) bool {
-	sa := w.deploymentServiceAccount(svc)
-	return w.admin.Get(w.ctx, client.ObjectKeyFromObject(sa), sa) != nil
+func egressErr(cfg Config, nodes []headscale.Node, host string) error {
+	_, err := egressAddress(cfg, nodes, host)
+	return err
 }
