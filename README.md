@@ -114,7 +114,7 @@ principles, how each is kept, and where it is not kept yet.
 | **Closed until opened** | It does not start until you name the namespaces that may publish. Services, VMs and egress are off by default | Ingress and HTTPRoute publishing is on; any Gateway counts until `GATEWAY_NAME` is set |
 | **One identity per service** | A single-use key per device, checked when minted and withdrawn if unused | A device's real tags are not compared with what was asked for |
 | **Only who is allowed publishes** | An [admission policy](config/admission-policy.yaml) asks for a permission per namespace and per tag, with ordinary RBAC, and protects what the operator writes | Optional, applied separately; it cannot see who may change the pods behind a Service |
-| **The asker does not choose the privilege** | Tags outside the owner's list are refused and nothing is minted | Names are first come, first served |
+| **The asker does not choose the privilege** | Tags outside the owner's list are refused and nothing is minted | Names are first come, first served unless `NAMESPACE_NAMES` is set |
 | **Remove only what is provably ours** | Devices are deleted by the key they joined with, never by name; dry run, and a cap on teardowns | A forged label in the proxy namespace can still point at another tagged, single-use device |
 | **Least privilege** | Restricted, non-root pods; each proxy reads only its own state; permissions trimmed to what is used | Cluster-wide write on Services; one namespace for the API key and the proxies; no NetworkPolicy ships |
 | **Pinned supply chain** | Images by digest, unpinned ones refused; dependencies scanned | No signed release; the egress forwarder is a third-party image |
@@ -134,9 +134,8 @@ principles, how each is kept, and where it is not kept yet.
   be set for the operator to start; `"*"` allows every namespace and is for a
   cluster only you can write to. Give a team its own tag with
   `NAMESPACE_TAGS` rather than `ALLOWED_TAGS`.
-- **Tailnet names are first come, first served.** Any allowed namespace can
-  take the name `gitlab` before its real owner does, and the owner is then
-  refused. There is no per-namespace list of names yet.
+- **Tailnet names are first come, first served** until `NAMESPACE_NAMES` says
+  which namespace owns which.
 - **The operator holds a headscale API key**, which is full control of the
   tailnet; headscale has no narrower one. Its Service permission is
   cluster-wide and includes delete, for the egress `<name>-mesh` Services

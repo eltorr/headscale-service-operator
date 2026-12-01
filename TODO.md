@@ -21,7 +21,7 @@ the wiring in `main` is not.
 | 1 | An `egress-target` annotation reached the forwarder's command line as written, so one annotation ran a command in a proxy pod | high | The host must be a DNS name or an IPv4 tailnet address |
 | 2a | Egress was started for every installation | medium | Off unless `EGRESS=true`. Off, an earlier proxy is left alone, and a deleted Service is still released |
 | 2b | A tailnet peer allowed to reach an egress node's SOCKS port got a proxy onto the tailnet as that node | medium | Egress proxies are made with `--shields-up`. One made by an older version has it only after it is rolled |
-| 2c | An egress target could be a name or address inside the cluster, a way round the asking namespace's NetworkPolicy | medium | The target must be a device headscale lists. A proxy already running with a refused target is reported and not removed |
+| 2c | An egress target could be a name or address inside the cluster, a way round the asking namespace's NetworkPolicy | medium | The target must be a device headscale lists, and the proxy dials its address and not its name. A proxy already running with a refused target is reported and not removed |
 | 3 | A minted key whose Secret could not be stored stayed valid for a day, and every retry minted another; a wildcard Ingress host and an over-long parent name did it without end | medium | Withdrawn on any failure to store, in a dry run too; nothing minted for a Secret the API server would refuse; wildcard Ingress hosts skipped |
 | 4 | The VM controller deleted the Service an operator under another annotation domain kept for the same VM | medium | A Service labelled for the VM under another domain is left alone |
 | 6 | The answer to a mint was not checked: a reusable or untagged key would be stored and reported as tagged | medium | The key must be single-use with exactly the tags asked for, or it is withdrawn |
@@ -38,6 +38,8 @@ the wiring in `main` is not.
 | 13h | The metrics endpoint was open and unauthenticated | low | Loopback unless asked otherwise. Still unauthenticated |
 | — | The Role granted verbs the code does not use | low | `patch` only where a proxy needs it, no PersistentVolumeClaim writes, leases by name |
 | — | `ALLOWED_NAMESPACES` unset meant every namespace may publish | medium | The operator does not start without it; `"*"` is how every namespace is asked for |
+| 12 | Tailnet names were first come, first served across namespaces | low | `NAMESPACE_NAMES` gives each name one owner. Unset, it is as before |
+| — | Whoever could edit an object in an allowed namespace could publish it, and forge what the operator writes there | medium | `config/admission-policy.yaml` asks for an RBAC permission per namespace and tag. It is applied separately |
 | — | `TARGET_PORT` had no range check | low | One port parser, sixteen bits |
 | — | Fourteen known vulnerabilities reachable through the HTTP client (Go standard library before 1.26.11, `golang.org/x/net`, `golang.org/x/text`) | — | `go.mod` requires Go 1.26.11; `x/net` 0.62.0 |
 
@@ -54,10 +56,9 @@ the wiring in `main` is not.
 | — | A device in front of a shared Gateway or ingress controller is not a boundary around its hostname: whoever reaches it can ask the Gateway for any other hostname it serves | design | One listener per hostname on a Gateway kept for the mesh. Until then, publish the Service directly where a per-service ACL has to hold |
 | 2d | An egress proxy's Service and listener accept any pod in the cluster | medium | A NetworkPolicy per egress proxy admitting only the parent's namespace, and the RBAC to make it |
 | 2e | Egress nodes take `NODE_TAGS` like published devices | low | A separate default tag for egress |
-| 2f | An egress target the proxy's ACL hides from it falls back to the pod's DNS, so a device's short name could resolve to a Service in the proxy namespace | low | Resolve only through the tailnet, or a NetworkPolicy on the proxy namespace |
 | 10 | Beside another domain's objects, one refused name stops a parent's other hostnames and its finalizer, with no Event | low | An Event on the parent, and carry on with the rest |
 | 11 | A tenant can hold the single teardown slot: an egress name meeting a route's name takes it on every retry, and the brake is global | low | Derive the owner's host from the owner's record; do not count a teardown that found nothing |
-| 12 | Tailnet names are first come, first served across namespaces; a route's parentRefs are trusted without checking the Gateway accepted it | low | A per-namespace list or prefix of names |
+| 12 | A route's parentRefs are trusted without checking the Gateway accepted it | low | Check the route's status |
 | 13i | No NetworkPolicy ships for the operator or the proxies | low | Ship them with the manifest |
 | — | Cluster-wide write on Services remains, for egress and published VMs | medium | A per-namespace Role for them |
 | — | The proxy's tailscale container has a writable root filesystem and no limits; the ServiceAccount token is mounted into the forwarder, which does not need it | low | Read-only root with an emptyDir for state; a projected token for the one container that needs it |
