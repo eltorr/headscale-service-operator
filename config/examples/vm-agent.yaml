@@ -1,0 +1,117 @@
+# A KubeVirt VM that is its own tailnet device (agent mode), as run on a live
+# cluster: Debian 13, headscale 0.29.8, Tailscale 1.104.7. It needs its
+# namespace in VM_AGENT_NAMESPACES and NAMESPACE_TAGS, VM_SSH_TAG set, and
+# config/vm-agent-role.yaml applied there. Nothing in it is a secret, and the
+# cloud-init part is the same for every VM.
+#
+# What was measured with it: joined by itself 2 min 16 s after `kubectl apply`
+# (disk import, first boot and the package install included); Tailscale SSH in
+# as a non-root user; ssh: "false" refused a new login after 2.3 s and closed an
+# open session after 2 s; a restart kept the device and its address, with a
+# login 23 s later; deleting the VM removed the device within 10 s.
+apiVersion: kubevirt.io/v1
+kind: VirtualMachine
+metadata:
+  name: dev
+  namespace: vms
+  annotations:
+    headscale.local/expose: "true"
+    # headscale.local/ssh: "false"   # takes Tailscale SSH away; default "true"
+    # headscale.local/mode: "proxy"  # a proxy in front of the VM instead
+spec:
+  runStrategy: Always
+  dataVolumeTemplates:
+    - metadata: { name: dev-root }
+      spec:
+        source:
+          registry:
+            url: "docker://quay.io/containerdisks/debian@sha256:c5311770c8f1a4c43d7858369df3d8f6403e89cccde876d32aa94ede22dced75"
+        storage:
+          accessModes: [ReadWriteOnce]
+          resources: { requests: { storage: 6Gi } }
+  template:
+    spec:
+      domain:
+        cpu: { cores: 1 }
+        memory: { guest: 1Gi }
+        devices:
+          disks:
+            # The root disk must outlive a restart: the node's identity is on
+            # it, and the key it joined with is spent. A containerDisk root
+            # would come back as a machine that cannot join.
+            - { name: root, disk: { bus: virtio } }
+            - { name: seed, disk: { bus: virtio } }
+            # What the operator hands over. The serial is what the guest
+            # finds the disk by.
+            - { name: tailnet, serial: tailnet, disk: { bus: virtio } }
+          # Pin the address: KubeVirt picks a new one for every start, and
+          # cloud-init wrote the guest's network settings for the first. A VM
+          # without this comes back from its first restart with no network.
+          interfaces: [{ name: default, masquerade: {}, macAddress: "02:00:00:00:00:01" }]
+          rng: {}
+      networks: [{ name: default, pod: {} }]
+      volumes:
+        - name: root
+          dataVolume: { name: dev-root }
+        # <vm name>-tailnet-join. The VM waits for the operator to make it.
+        - name: tailnet
+          secret: { secretName: dev-tailnet-join }
+        - name: seed
+          cloudInitNoCloud:
+            userData: |
+              #cloud-config
+              ssh_pwauth: false
+              package_update: true
+              packages: [curl, ca-certificates]
+              write_files:
+                - path: /etc/systemd/system/tailnet-join.service
+                  content: |
+                    [Unit]
+                    Description=Join the tailnet with what the operator handed over
+                    After=network-online.target tailscaled.service
+                    Wants=network-online.target
+                    ConditionPathExists=/dev/disk/by-id/virtio-tailnet
+                    [Service]
+                    Type=oneshot
+                    ExecStartPre=/bin/mkdir -p /run/tailnet
+                    ExecStartPre=/bin/sh -c 'mountpoint -q /run/tailnet || mount -o ro /dev/disk/by-id/virtio-tailnet /run/tailnet'
+                    ExecStart=/bin/sh /run/tailnet/join.sh
+                    Restart=on-failure
+                    RestartSec=15
+                    [Install]
+                    WantedBy=multi-user.target
+              runcmd:
+                - curl -fsSL https://pkgs.tailscale.com/stable/debian/trixie.noarmor.gpg -o /usr/share/keyrings/tailscale-archive-keyring.gpg
+                - curl -fsSL https://pkgs.tailscale.com/stable/debian/trixie.tailscale-keyring.list -o /etc/apt/sources.list.d/tailscale.list
+                - apt-get update -qq
+                # 1.104.4 or newer: older agents have Tailscale SSH flaws headscale 0.29.7 names.
+                - apt-get install -y -qq tailscale=1.104.7
+                - systemctl daemon-reload
+                - systemctl enable --now tailnet-join.service
+---
+# An agent VM is reached over the tailnet and by nothing in the cluster. This
+# keeps it to DNS and the internet (headscale's front door, the relay, package
+# mirrors). Checked on Cilium: the cluster's API, its Services and the LAN
+# were closed to the VM, and a Gateway on the LAN answered it 403.
+#
+# If a tailnet device the VM must reach sits on a private address (a firewall
+# that is the tailnet's DNS server, say) and the relay does not carry its
+# answers, add its WireGuard port, as the commented rule does.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: tailnet-only, namespace: vms }
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress:
+    - to:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: kube-system } }
+          podSelector: { matchLabels: { k8s-app: kube-dns } }
+      ports: [{ port: 53, protocol: UDP }, { port: 53, protocol: TCP }]
+    # - to: [{ ipBlock: { cidr: 10.1.1.1/32 } }]
+    #   ports: [{ port: 41641, protocol: UDP }]
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16]

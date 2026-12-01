@@ -1,0 +1,112 @@
+// A headscale policy for a tailnet that headscale-service-operator publishes
+// into. Deny by default. docs/POLICY.md explains it and how to roll it out.
+// Replace admin@example.com, and drop the roles you do not have, with their
+// tests: a test that names a tag no device has fails.
+//
+// THE SHAPE. Every device has one ROLE tag, which says what it is and decides
+// what it may reach. It may also have CAPABILITY tags, which say what may be
+// done TO it and give it no reach of its own. A rule names roles as sources;
+// a capability tag is only ever a destination. A service or VM is published
+// by headscale-service-operator under these tags:
+//
+//   role        is                                    operator setting
+//   tag:infra   DNS and network gear                  never through the operator
+//   tag:svc     a published service                   NODE_TAGS
+//   tag:vm      a VM                                  VM_TAGS + NAMESPACE_TAGS
+//   tag:ai      a model/GPU host                      ALLOWED_TAGS
+//   tag:client  an endpoint such as a TV              never through the operator
+//   capability
+//   tag:ssh     Tailscale SSH is allowed into it      VM_SSH_TAG (ssh: "true")
+//
+// A person's own device has no tag and is reached by its owner and admins.
+//
+// The tests/sshTests blocks below are enforced by headscale itself: a write
+// or reload that fails them is rejected. At START a failure is only a warning,
+// so run `headscale policy check` before a deploy that restarts headscale.
+{
+  "groups": {
+    "group:admins": ["admin@example.com"],
+    // Others get a group and grants of their own; being a member reaches only
+    // their own devices.
+  },
+
+  "tagOwners": {
+    // roles
+    "tag:infra":  ["group:admins"],
+    "tag:svc":    ["group:admins"],
+    "tag:vm":     ["group:admins"],
+    "tag:ai":     ["group:admins"],
+    "tag:client": ["group:admins"],
+    // capabilities: destinations only
+    "tag:ssh":    ["group:admins"],
+  },
+
+  "acls": [
+    // People. Admins reach everything; a member reaches their own devices
+    // (Tailscale SSH needs this path to port 22 as well as its ssh rule).
+    {"action": "accept", "src": ["group:admins"], "dst": ["*:*"]},
+    {"action": "accept", "src": ["autogroup:member"], "dst": ["autogroup:self:*"]},
+
+    // Every device may resolve names.
+    {"action": "accept",
+     "src": ["autogroup:member", "tag:svc", "tag:vm", "tag:ai", "tag:client"],
+     "dst": ["tag:infra:53"]},
+
+    // Machines use services, over HTTPS and nothing else. Not each other, and not a service's other ports.
+    {"action": "accept", "src": ["tag:vm", "tag:ai"], "dst": ["tag:svc:443"]},
+
+    // The model API, and only that port.
+    {"action": "accept", "src": ["tag:svc", "tag:vm"], "dst": ["tag:ai:11434"]},
+
+    // Nothing else.
+  ],
+
+  "ssh": [
+    // autogroup:nonroot IS supported by headscale >= 0.26. Do NOT replace it
+    // with a fixed user list: VMs log in as whatever account cloud-init made
+    // (ubuntu, debian, a name of your own). root is not offered:
+    // log in as yourself and use sudo, which leaves a record of who it was.
+    // The capability decides, not the role: ssh: "false" takes tag:ssh off.
+    {"action": "accept", "src": ["group:admins"],
+     "dst": ["tag:ssh"], "users": ["autogroup:nonroot"]},
+
+    // Self-service: every member may SSH ONLY into devices THEY own. Tagged
+    // nodes are structurally excluded.
+    {"action": "accept", "src": ["autogroup:member"],
+     "dst": ["autogroup:self"], "users": ["autogroup:nonroot"]},
+  ],
+
+  // ---- Guard rails: headscale rejects any policy that breaks these --------
+  "tests": [
+    // people
+    {"src": "admin@example.com",
+     "accept": ["tag:svc:443", "tag:vm:22", "tag:vm:3389", "tag:infra:22", "tag:infra:443", "tag:ai:11434"]},
+    // a service cannot initiate into anything but DNS and the model API
+    {"src": "tag:svc",
+     "accept": ["tag:infra:53", "tag:ai:11434"],
+     "deny": ["tag:vm:22", "tag:vm:443", "tag:vm:3389", "tag:svc:443", "tag:svc:8080",
+              "tag:infra:22", "tag:infra:443", "tag:ai:22", "tag:ssh:22"]},
+    // a VM uses services; it does not reach other VMs, service backdoors or the firewall
+    {"src": "tag:vm",
+     "accept": ["tag:infra:53", "tag:svc:443", "tag:ai:11434"],
+     "deny": ["tag:vm:22", "tag:vm:443", "tag:vm:3389", "tag:svc:22", "tag:svc:3000", "tag:svc:8080",
+              "tag:svc:9000", "tag:infra:22", "tag:infra:443", "tag:ai:22", "tag:ssh:22"]},
+    {"src": "tag:ai",
+     "accept": ["tag:infra:53", "tag:svc:443"],
+     "deny": ["tag:vm:22", "tag:svc:8080", "tag:infra:22", "tag:infra:443", "tag:ssh:22"]},
+    // an endpoint resolves names and no more
+    {"src": "tag:client",
+     "accept": ["tag:infra:53"],
+     "deny": ["tag:svc:443", "tag:vm:22", "tag:vm:443", "tag:ai:11434", "tag:infra:22", "tag:infra:443"]},
+    // a capability tag gives no reach of its own
+    {"src": "tag:ssh", "deny": ["tag:svc:8080", "tag:vm:22", "tag:infra:22", "tag:ssh:22", "tag:client:22"]},
+  ],
+  "sshTests": [
+    {"src": "admin@example.com", "dst": ["tag:ssh"], "accept": ["ubuntu"], "deny": ["root"]},
+    // no machine gets a shell anywhere
+    {"src": "tag:svc",    "dst": ["tag:ssh"], "deny": ["root", "ubuntu"]},
+    {"src": "tag:vm",     "dst": ["tag:ssh"], "deny": ["root", "ubuntu"]},
+    {"src": "tag:ai",     "dst": ["tag:ssh"], "deny": ["root", "ubuntu"]},
+    {"src": "tag:client", "dst": ["tag:ssh"], "deny": ["root", "ubuntu"]},
+  ],
+}

@@ -1,0 +1,427 @@
+# Deployment manifests for headscale-service-operator.
+#
+# The API key mounted here can delete any node on the tailnet. Everything below
+# is scoped on that basis: no shell in the image, non-root, read-only root
+# filesystem, and RBAC limited to the objects the operator actually creates.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: headscale-system
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: headscale-service-operator
+  namespace: headscale-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: headscale-service-operator
+rules:
+  # Ingresses are watched cluster-wide; update is for the operator's
+  # finalizer and patch for its status annotation, both of which are part of
+  # the object's metadata. Everything the operator creates for an Ingress
+  # lives in the proxy namespace and is covered by the Role below.
+  #
+  # There is no rule for ingresses/finalizers or httproutes/finalizers. That
+  # subresource is not what adding a finalizer needs. It is checked only when
+  # an owner reference with blockOwnerDeletion is set on a dependent, and the
+  # operator sets no owner reference to an Ingress or an HTTPRoute at all:
+  # proxies live in another namespace, where one would be invalid.
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["ingresses"]
+    verbs: ["get", "list", "watch", "update", "patch"]
+  # Gateway API HTTPRoutes are watched cluster-wide alongside Ingresses.
+  - apiGroups: ["gateway.networking.k8s.io"]
+    resources: ["httproutes"]
+    verbs: ["get", "list", "watch", "update", "patch"]
+  # Services are watched cluster-wide for two annotations: expose, which
+  # publishes a Service on the tailnet, and egress-target. Either needs
+  # update for its finalizer and patch for the status annotation, and for
+  # egress the workload-facing <name>-mesh Service is created next to the
+  # annotated Service, in whatever namespace that is. Publishing a Service
+  # needed nothing added here. deletecollection is deliberately not here:
+  # cluster-wide, it is one call that removes every Service in a namespace,
+  # and cleanup deletes the Services it made one by one.
+  - apiGroups: [""]
+    resources: ["services"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  # KubeVirt VMs, only to read them: a published VM gets a Service of its
+  # own, and nothing is ever written to the VM. Used only with PUBLISH_VMS;
+  # on a cluster without KubeVirt the rule grants nothing.
+  - apiGroups: ["kubevirt.io"]
+    resources: ["virtualmachines"]
+    verbs: ["get", "list", "watch"]
+  # Events may be emitted against objects in any namespace.
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["create", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: headscale-service-operator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: headscale-service-operator
+subjects:
+  - kind: ServiceAccount
+    name: headscale-service-operator
+    namespace: headscale-system
+---
+# Everything the operator writes lives here, in the proxy namespace, so the
+# grants live here too. A compromised operator token can then damage only this
+# namespace's workloads, not read every secret in the cluster.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: headscale-service-operator
+  namespace: headscale-system
+rules:
+  # Proxy workloads. delete/deletecollection back the label-driven cleanup the
+  # finalizer performs -- there are no owner references across namespaces to
+  # garbage-collect for us.
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete", "deletecollection"]
+  # persistentvolumeclaims: the operator has created none since node state
+  # moved into Secrets. It still lists them, here only, so that a state
+  # volume left by the earlier layout is removed with the rest of its proxy.
+  - apiGroups: [""]
+    resources: ["secrets", "configmaps", "serviceaccounts", "persistentvolumeclaims"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete", "deletecollection"]
+  # Per-proxy Roles/RoleBindings scope each proxy to its own state secret.
+  # RBAC's escalation check permits creating them because the operator itself
+  # holds the permissions being granted.
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["roles", "rolebindings"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete", "deletecollection"]
+  # Leader election, so only one replica reaps.
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "list", "watch", "create", "update", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: headscale-service-operator
+  namespace: headscale-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: headscale-service-operator
+subjects:
+  - kind: ServiceAccount
+    name: headscale-service-operator
+    namespace: headscale-system
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: headscale-service-operator
+  namespace: headscale-system
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: headscale-service-operator }
+  template:
+    metadata:
+      labels: { app: headscale-service-operator }
+    spec:
+      serviceAccountName: headscale-service-operator
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: operator
+          # Replace with the built image reference.
+          image: REGISTRY/headscale-service-operator:VERSION
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+          env:
+            # Cluster-internal address for the operator's own API calls.
+            - name: HEADSCALE_URL
+              value: http://headscale.headscale.svc.cluster.local:8080
+            # The address proxy pods register against, which must be reachable
+            # from wherever they run -- not necessarily the same URL as above.
+            # REQUIRED: replace with your headscale server URL.
+            - name: LOGIN_SERVER
+              value: https://headscale.example.com
+            - name: HEADSCALE_USER
+              value: CHANGEME
+            # The domain every annotation, label and finalizer is filed under.
+            # Leave it unset for headscale.local/expose and so on. Set it only
+            # for a cluster that already has objects under another name, and
+            # never change it on a running operator: under a new domain it
+            # sees nothing the old one made (see "The annotation domain").
+            # - name: ANNOTATION_DOMAIN
+            #   value: headscale.local
+            - name: PROXY_NAMESPACE
+              value: headscale-system
+            - name: INGRESS_CLASS
+              value: cilium
+            # Which Gateway's HTTPRoutes are considered, as namespace/name (a
+            # bare name matches a Gateway of that name in any namespace).
+            # Unset or empty means every Gateway: an HTTPRoute that asks to be
+            # exposed is put on the tailnet whichever Gateway it is attached
+            # to, and the operator says so once in its log at startup.
+            # - name: GATEWAY_NAME
+            #   value: gateway/lab
+            # HTTPRoutes are watched unless this is "false". Set it to
+            # "false" on a cluster without the Gateway API: the operator
+            # cannot watch a kind the cluster does not serve, and with
+            # watching on it treats "no such kind" for HTTPRoutes as a
+            # discovery failure to retry, not as there being no routes.
+            # - name: WATCH_HTTPROUTES
+            #   value: "false"
+            # Where the proxies forward to, as namespace/name: the Service in
+            # front of whatever terminates TLS for the exposed hostnames. For
+            # HTTPRoutes that is the Gateway's own Service, which Cilium names
+            # cilium-gateway-<gateway name>; for Ingresses it is the ingress
+            # controller's, such as kube-system/cilium-ingress. A value not in
+            # that form stops the operator at startup.
+            - name: TARGET_SERVICE
+              value: gateway/cilium-gateway-lab
+            # The ACL tags every proxy node gets. Comma-separated.
+            - name: NODE_TAGS
+              value: tag:svc
+            # Tags a Service, Ingress or HTTPRoute may ask for instead, with
+            # the headscale.local/tags annotation. Comma-separated, in
+            # addition to NODE_TAGS. Unset or empty means no overrides: an
+            # annotation naming any other tag is refused and nothing is
+            # minted for it. The operator mints with an admin API key, so
+            # every tag listed here is one that anybody able to edit those
+            # objects can put a node under; list service tags only. A node
+            # may carry several: an annotation of "tag:web,tag:svc" needs
+            # tag:web listed here, tag:svc being a default already.
+            # - name: ALLOWED_TAGS
+            #   value: tag:web,tag:db
+            # Which namespaces may publish anything, comma-separated. Unset
+            # means every namespace. An object in any other is refused, with
+            # a NamespaceNotAllowed Warning on it; a proxy it already has
+            # keeps running, so shortening this list removes nothing.
+            # - name: ALLOWED_NAMESPACES
+            #   value: apps,media
+            # Tags only one namespace's objects may ask for, besides
+            # ALLOWED_TAGS: namespace=tags entries separated by semicolons.
+            # A team's own tag belongs here rather than in ALLOWED_TAGS,
+            # which is every namespace's.
+            # - name: NAMESPACE_TAGS
+            #   value: media=tag:media,tag:tv;ci=tag:ci
+            # Exposing a service should be a decision, not a side effect of
+            # installing a chart. This is about Ingresses and HTTPRoutes
+            # only. A Service is published on the tailnet only while
+            # PUBLISH_SERVICES below is "true", and then only when it carries
+            # headscale.local/expose: "true"; it then gets a node of
+            # its own that forwards its TCP ports to it. On such a Service, headscale.local/hostname sets
+            # the tailnet name (default: the Service's name) and
+            # headscale.local/ports narrows the ports (default: every
+            # TCP port; numbers or names, comma-separated). What was
+            # published is reported back in the headscale.local/status
+            # annotation on the Service, Ingress or HTTPRoute.
+            - name: DEFAULT_EXPOSE
+              value: "false"
+            # Publishing Services directly, each as a device of its own.
+            # Off: a Service is never published, whatever its annotations
+            # say, and a device published while this was on is left as it
+            # is (neither looked after nor removed). It ships off because a
+            # Service may already carry headscale.local/expose: "true"
+            # for some other reason, a chart that copies its Ingress
+            # annotations for one, and turning this on publishes every such
+            # Service. List the Services that carry it before setting
+            # "true". Anything but "true" or "false" stops the operator at
+            # startup.
+            - name: PUBLISH_SERVICES
+              value: "false"
+            # Publishing KubeVirt VMs that carry
+            # headscale.local/expose: "true", each as a device of its
+            # own in front of the VM. Needs PUBLISH_SERVICES as well.
+            - name: PUBLISH_VMS
+              value: "false"
+            # Tags of a published VM that asks for none; NODE_TAGS when
+            # unset. They must be tags its namespace may ask for, so pair it
+            # with NAMESPACE_TAGS: vms=tag:vm.
+            # - name: VM_TAGS
+            #   value: tag:vm
+            # Namespaces whose VMs run the Tailscale client themselves and
+            # are handed a key each; their SSH is Tailscale SSH. Needs the
+            # Role in vm-agent-role.yaml in each, and the tag below.
+            # - name: VM_AGENT_NAMESPACES
+            #   value: vms
+            # The tag the policy's ssh rule names. It is on an agent VM's
+            # node while its ssh annotation says so. Nobody may ask for it,
+            # so it must not be in any of the tag lists above.
+            # - name: VM_SSH_TAG
+            #   value: tag:ssh
+            # The whole operator's dry run. While this is "true" nothing
+            # destructive or identity-changing happens anywhere: no tailnet
+            # node is deleted or retagged, no pre-auth key expired or
+            # replaced, no proxy object deleted, no node state emptied and no
+            # proxy passed from one parent to another. Each such decision is
+            # logged in one line beginning "dry run: would ", with what and
+            # why. What only adds is still done: a newly exposed parent gets
+            # its key and its proxy, a key id found for an older proxy is
+            # recorded, a node's tags are recorded as found, and the status
+            # annotation is written. An object deleted or un-exposed
+            # meanwhile keeps its finalizer (and stays Terminating) until
+            # this is turned off, and its device stays on the tailnet until
+            # then; nothing is lost by that. This does not hold PROXY_ROLL:
+            # with PROXY_ROLL=one, proxy pods are restarted one at a time
+            # even while this is on, which is the intended canary.
+            #
+            # It ships on. Run the first rollout this way, read the log for
+            # "dry run: would" lines, and set it to "false" only when each
+            # of them is something you want done. Anything but "true" or
+            # "false" stops the operator at startup.
+            - name: DRY_RUN
+              value: "true"
+            # The teardown brake: the most proxies the operator tears down
+            # in any ten minutes, across every controller and the periodic
+            # cleanup. Past that it refuses, logs an error naming this
+            # setting, puts a TeardownsHeld Warning on the object, and tries
+            # again later; an object being deleted keeps its finalizer
+            # meanwhile. This is what keeps a wrong GATEWAY_NAME,
+            # INGRESS_CLASS or DEFAULT_EXPOSE, which makes every proxy look
+            # unwanted at once, from removing them all. 0 allows none.
+            # Removing more proxies than this at once on purpose just takes
+            # a few windows; raise it if that is routine for you.
+            #
+            # The same number caps how many proxies have their pre-auth key
+            # replaced (which empties their node state and restarts them)
+            # in ten minutes, counted separately. And whatever this says, at
+            # most one node is retagged in ten minutes (none with 0), so a
+            # wrong NODE_TAGS changes one node's place in the ACLs before it
+            # is noticed, not every node's.
+            #
+            # What it allowed is recorded in the ConfigMap
+            # headscale-operator-teardowns in this namespace, so a restart
+            # does not allow as many again at once. While that record cannot
+            # be read or written nothing is torn down, re-keyed or retagged;
+            # after a start at which it could not be read, or did not exist,
+            # the first ten minutes count as full.
+            - name: MAX_TEARDOWNS
+              value: "1"
+            # How a proxy that is already running gets a changed pod template
+            # or serve config. A new operator version may build proxies
+            # differently (this one adds a restricted security context), and
+            # writing the new template restarts the proxy's pod. The serve
+            # config is where the proxy forwards to; it changes with
+            # TARGET_SERVICE, TARGET_PORT or a published Service's ports, and
+            # a running proxy reloads it without a restart, so rewriting it
+            # repoints the proxy. Both go to an existing proxy together, in
+            # the one decision below. While DRY_RUN is on a running proxy's
+            # serve config is not rewritten at all.
+            #   "none"  existing proxies keep the template they have and are
+            #           not restarted; proxies created from now on get the
+            #           new one.
+            #   "one"   one proxy at a time, in order of name. The next
+            #           follows ten minutes after the last, and only once the
+            #           last has an available pod and its tailnet node is
+            #           online. If the last is not healthy five minutes after
+            #           it was rolled the roll stops, with an error in the
+            #           log and a ProxyRollStopped Warning on the objects
+            #           still waiting. Nothing is rolled back automatically.
+            #           A proxy whose auth-key Secret records no key id is
+            #           not rolled (its health could not be shown); the log
+            #           says so once, and the others go on without it.
+            #   "all"   every proxy as soon as it is reconciled.
+            # The operator's own default is "one". It ships as "none" for the
+            # first rollout, so that installing this version restarts
+            # nothing; set it to "one" once the operator has been watched
+            # running. A restart onto a replacement pre-auth key is not held
+            # by this setting.
+            - name: PROXY_ROLL
+              value: "none"
+            # The images proxies run, pinned by digest. The defaults are the
+            # ones this version of the operator was released with; set these
+            # to run a newer release or a mirror. An image without a digest
+            # stops the operator at startup, unless ALLOW_UNPINNED_IMAGES is
+            # "true". A change reaches running proxies as PROXY_ROLL says.
+            # - name: PROXY_IMAGE
+            #   value: docker.io/tailscale/tailscale:v1.104.7@sha256:72c1e19e0aedca96b8533bbb0b4368564410ff20b17e53b804eb6c1f04a31be4
+            # - name: FORWARDER_IMAGE
+            #   value: docker.io/alpine/socat:1.8.1.3@sha256:c95c67c1b4860a195bb2ea1351cb8388e1ec1bf4636633ccac7e0d19661ed5fe
+            # Deleting is opt-in. With this on, the periodic cleanup removes
+            # nothing: it logs one "would remove headscale node" or "would
+            # delete proxy object" line for each thing it would have removed.
+            # Read a pass, confirm the list is what you expect, then turn
+            # this off. The cleanup also removes nothing while DRY_RUN above
+            # is on; both have to be "false" for it to act.
+            - name: REAP_DRY_RUN
+              value: "true"
+            # The cleanup removes a tailnet node only when an auth-key Secret
+            # in this namespace records the key it joined with. A node that
+            # carries one of the operator's tags and joined with a single-use
+            # key, but is recorded nowhere, may be a proxy whose objects are
+            # all gone, or one somebody enrolled by hand; the operator cannot
+            # tell, leaves it, and says so once in its log. Set this to have
+            # such nodes removed (still subject to REAP_DRY_RUN). A node that
+            # joined with a reusable key is never removed either way.
+            # - name: REAP_UNRECORDED
+            #   value: "true"
+            # The headscale API key, read from the Secret mounted below as a
+            # file rather than from an environment variable, so that it can be
+            # replaced under a running operator. API keys expire, and an
+            # expired one stops every mint and every cleanup.
+            #
+            # To rotate: create a new key (`headscale apikeys create`), put it
+            # in the `apikey` field of the headscale-operator-apikey Secret,
+            # then expire the old key. The kubelet refreshes the file within
+            # about a minute and the operator re-reads it by itself; nothing
+            # is restarted. While headscale rejects the key the pod reports
+            # not ready, and says why in its log and in Events on the objects
+            # it could not reconcile.
+            #
+            # HEADSCALE_APIKEY (the key itself, from a secretKeyRef) still
+            # works, but is read once: rotating it means restarting the pod.
+            # If both are set the file is used, and the operator says so at
+            # startup.
+            - name: HEADSCALE_APIKEY_FILE
+              value: /etc/headscale-operator/apikey
+            # Set as well, from the same Secret and key, during the move to
+            # the file. The build before this one reads only this variable,
+            # so without it a rollback that puts the old image back under
+            # this environment crash-loops with no key. This build ignores
+            # it while HEADSCALE_APIKEY_FILE is set. Remove it once a
+            # rollback past this version is no longer wanted; a rollback
+            # should in any case restore the previous Deployment spec as a
+            # whole (docs/DESIGN.md, "Rolling back").
+            - name: HEADSCALE_APIKEY
+              valueFrom:
+                secretKeyRef:
+                  name: headscale-operator-apikey
+                  key: apikey
+          volumeMounts:
+            # The whole directory, not a subPath: a subPath mount is a copy
+            # taken at pod start and is never refreshed.
+            - name: apikey
+              mountPath: /etc/headscale-operator
+              readOnly: true
+          ports:
+            - { name: metrics, containerPort: 8080 }
+            - { name: probes, containerPort: 8081 }
+          livenessProbe:
+            httpGet: { path: /healthz, port: 8081 }
+            initialDelaySeconds: 15
+          # Liveness is a bare ping and does not look at headscale: an
+          # outage there must not restart the operator in a loop. Readiness
+          # makes an authenticated call (cached for 30 s, given up after 3 s)
+          # and fails only when headscale rejects the API key, hence the
+          # timeout longer than the default second.
+          readinessProbe:
+            httpGet: { path: /readyz, port: 8081 }
+            initialDelaySeconds: 5
+            timeoutSeconds: 5
+          resources:
+            requests: { cpu: 10m, memory: 64Mi }
+            limits: { memory: 256Mi }
+      volumes:
+        - name: apikey
+          secret:
+            secretName: headscale-operator-apikey
+            items:
+              - { key: apikey, path: apikey }
