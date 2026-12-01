@@ -17,10 +17,12 @@ func TestOperatorPolicyKnowsWhatTheOperatorMakes(t *testing.T) {
 	}
 	// YAML folds lines; a name the policy quotes is never split over two.
 	text := string(raw)
+	// The file says the default domain, whichever the tests are run under.
+	shipped := func(k string) string { return keyUnder(DefaultDomain, nameOf(k)) }
 	for what, want := range map[string]string{
-		"the label of a VM's Service":       "'" + LabelVM + "' in l",
+		"the label of a VM's Service":       "'" + shipped(LabelVM) + "' in l",
 		"the label of a proxy's children":   "l[?'" + LabelManaged + "'].orValue('') == '" + managedBy + "'",
-		"the parent label":                  "'" + LabelParentName + "' in l",
+		"the parent label":                  "'" + shipped(LabelParentName) + "' in l",
 		"the name of a VM's Service":        "+ '" + vmServiceSuffix + "' == object.metadata.name",
 		"bindings":                          "request.resource.resource != 'rolebindings' ||",
 		"the name of a join Secret":         "endsWith('" + vmServiceSuffix + joinSecretSuffix + "')",
@@ -35,7 +37,7 @@ func TestOperatorPolicyKnowsWhatTheOperatorMakes(t *testing.T) {
 		}
 	}
 	for _, f := range []string{finalizer, publishFinalizer, AnnStatus} {
-		if !strings.Contains(text, "'"+f+"'") {
+		if !strings.Contains(text, "'"+shipped(f)+"'") {
 			t.Errorf("the policy does not let the operator write %s", f)
 		}
 	}
